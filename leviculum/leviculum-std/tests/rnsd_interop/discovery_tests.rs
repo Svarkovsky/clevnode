@@ -579,6 +579,7 @@ fn discovered_record_msgpack_interops_with_python_umsgpack() {
         ifac_netname: None,
         ifac_netkey: None,
         discovery_hash: [0x22; STAMP_SIZE],
+        ..Default::default()
     };
     let ts = 1_700_000_000.0_f64;
     let record = DiscoveredInterfaceRecord::from_discovered(&di, 2, ts, ts, ts, 0);

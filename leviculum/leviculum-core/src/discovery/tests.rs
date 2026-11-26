@@ -533,3 +533,53 @@ fn an_unknown_tag_whose_value_overruns_the_map_is_rejected() {
         "a value that overruns the map must fail the parse, proving the skip reads it"
     );
 }
+
+#[test]
+fn rns_161_discovery_encode_matches_python_and_decodes_both_workblocks() {
+    let tid = arr16(TID_HEX);
+    let net = arr16(NETID_HEX);
+
+    // Byte-for-byte Python RNS 1.6.1 Discovery.InterfaceAnnouncer packed payload.
+    const D16_PACKED: &str = "8d00b14261636b626f6e65496e7465726661636501c3ccfec41000112233445566778899aabbccddeeffccfda3524e53ccfca5312e362e31ccfbcb4037800000000000ccfacb402f9a0000000000ccffb1524e53202d20446572707920436c6f756403c004c005c002ad64657270792e6578616d706c6506cd1092";
+    const D16_APP_ER0: &str = "008d00b14261636b626f6e65496e7465726661636501c3ccfec41000112233445566778899aabbccddeeffccfda3524e53ccfca5312e362e31ccfbcb4037800000000000ccfacb402f9a0000000000ccffb1524e53202d20446572707920436c6f756403c004c005c002ad64657270792e6578616d706c6506cd109287ce906f5ddb1a4928240540ee5aa046326cb180f4c65779980ac6331fe59d8d";
+    const D16_APP_ER20: &str = "008d00b14261636b626f6e65496e7465726661636501c3ccfec41000112233445566778899aabbccddeeffccfda3524e53ccfca5312e362e31ccfbcb4037800000000000ccfacb402f9a0000000000ccffb1524e53202d20446572707920436c6f756403c004c005c002ad64657270792e6578616d706c6506cd109293a8e85dcf29e5e79d06224068161f25cbd7d83fbf27e7395044dafea45260ba";
+    const D16_DHASH: &str = "b208684a7953560cfd22e014ee54947821030a15a716e2eac5c69ce0bebba4a0";
+
+    let desc = InterfaceDescriptor {
+        interface_type: "BackboneInterface".into(),
+        name: Some("RNS - Derpy Cloud".into()),
+        reachable_on: Some("derpy.example".into()),
+        port: Some(4242),
+        transport_impl: Some("RNS".into()),
+        transport_vers: Some("1.6.1".into()),
+        dst_cost: Some(23.5),
+        pr_cost: Some(15.8),
+        ..Default::default()
+    };
+    let encoded = encode_info(&desc, &tid, true).expect("encode_info");
+    assert_eq!(encoded, hx(D16_PACKED));
+
+    for app_hex in [D16_APP_ER0, D16_APP_ER20] {
+        let d = parse_announce_app_data(&hx(app_hex), &net, DEFAULT_STAMP_VALUE)
+            .expect("RNS 1.6.1 announce must validate");
+        assert_eq!(d.interface_type, "BackboneInterface");
+        assert!(d.transport);
+        assert_eq!(d.name, "RNS - Derpy Cloud");
+        assert_eq!(d.impl_name.as_deref(), Some("RNS"));
+        assert_eq!(d.impl_version.as_deref(), Some("1.6.1"));
+        assert_eq!(d.dst_cost, Some(23.5));
+        assert_eq!(d.pr_cost, Some(15.80078125));
+        assert_eq!(d.discovery_hash, arr32(D16_DHASH));
+        assert!(d.value >= 16);
+    }
+
+    // Silent-by-default check: when transport_impl is None, none of 0xFA..=0xFD are emitted.
+    let silent = InterfaceDescriptor {
+        transport_impl: None,
+        transport_vers: Some("0.8.1".into()),
+        dst_cost: Some(0.0),
+        pr_cost: Some(0.0),
+        ..desc
+    };
+    assert_eq!(encode_info(&silent, &tid, true).unwrap()[0], 0x89);
+}

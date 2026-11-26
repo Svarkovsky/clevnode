@@ -128,6 +128,14 @@ pub struct DiscoveredInterfaceRecord {
     pub cr: Option<u64>,
     /// Ready-to-paste config entry (`rnstatus -D`), for types that support it.
     pub config_entry: Option<String>,
+    /// Announced implementation name, if present (RNS 1.6.x).
+    pub impl_name: Option<String>,
+    /// Announced implementation version, if present (RNS 1.6.x).
+    pub impl_version: Option<String>,
+    /// Announced destination stamp cost, if present (RNS 1.6.x).
+    pub dst_cost: Option<f64>,
+    /// Announced path-request stamp cost, if present (RNS 1.6.x).
+    pub pr_cost: Option<f64>,
     /// Stable per-endpoint hash, `full_hash(hex(transport_id) + name)`.
     pub discovery_hash: [u8; STAMP_SIZE],
     /// First-seen timestamp (preserved across re-announces).
@@ -179,6 +187,10 @@ impl DiscoveredInterfaceRecord {
             sf: di.spreadingfactor,
             cr: di.codingrate,
             config_entry,
+            impl_name: di.impl_name.clone(),
+            impl_version: di.impl_version.clone(),
+            dst_cost: di.dst_cost,
+            pr_cost: di.pr_cost,
             discovery_hash: di.discovery_hash,
             discovered,
             last_heard,
@@ -271,6 +283,18 @@ impl DiscoveredInterfaceRecord {
         if let Some(v) = &self.config_entry {
             kv!("config_entry", msgpack::write_str(&mut body, v));
         }
+        if let Some(v) = &self.impl_name {
+            kv!("impl_name", msgpack::write_str(&mut body, v));
+        }
+        if let Some(v) = &self.impl_version {
+            kv!("version", msgpack::write_str(&mut body, v));
+        }
+        if let Some(v) = self.dst_cost {
+            kv!("dst_cost", msgpack::write_float64(&mut body, v));
+        }
+        if let Some(v) = self.pr_cost {
+            kv!("pr_cost", msgpack::write_float64(&mut body, v));
+        }
 
         kv!(
             "discovery_hash",
@@ -326,6 +350,10 @@ impl DiscoveredInterfaceRecord {
         let mut sf: Option<u64> = None;
         let mut cr: Option<u64> = None;
         let mut config_entry: Option<String> = None;
+        let mut impl_name: Option<String> = None;
+        let mut impl_version: Option<String> = None;
+        let mut dst_cost: Option<f64> = None;
+        let mut pr_cost: Option<f64> = None;
         let mut discovery_hash: Option<[u8; STAMP_SIZE]> = None;
         let mut discovered: Option<f64> = None;
         let mut last_heard: Option<f64> = None;
@@ -339,22 +367,38 @@ impl DiscoveredInterfaceRecord {
                 "name" => name = Some(read_str(data, &mut pos)?),
                 "received" => received = Some(msgpack::read_float64(data, &mut pos)?),
                 "stamp" => stamp = Some(read_bin_array(data, &mut pos)?),
-                "value" => value = Some(msgpack::read_msgpack_uint(data, &mut pos)? as u32),
+                "value" => {
+                    let saved = pos;
+                    if let Some(v) = msgpack::read_msgpack_uint(data, &mut pos) {
+                        value = Some(v as u32);
+                    } else {
+                        pos = saved;
+                        let f = msgpack::read_float64(data, &mut pos)?;
+                        if !(f >= 0.0 && f.is_finite()) {
+                            return None;
+                        }
+                        value = Some(f as u32);
+                    }
+                }
                 "transport_id" => transport_id = Some(read_str(data, &mut pos)?),
                 "network_id" => network_id = Some(read_str(data, &mut pos)?),
                 "hops" => hops = Some(msgpack::read_msgpack_uint(data, &mut pos)? as u32),
                 "latitude" => latitude = read_float_or_nil(data, &mut pos)?,
                 "longitude" => longitude = read_float_or_nil(data, &mut pos)?,
                 "height" => height = read_float_or_nil(data, &mut pos)?,
-                "ifac_netname" => ifac_netname = Some(read_str(data, &mut pos)?),
-                "ifac_netkey" => ifac_netkey = Some(read_str(data, &mut pos)?),
-                "reachable_on" => reachable_on = Some(read_str(data, &mut pos)?),
+                "ifac_netname" => ifac_netname = super::read_str_or_nil(data, &mut pos)?,
+                "ifac_netkey" => ifac_netkey = super::read_str_or_nil(data, &mut pos)?,
+                "reachable_on" => reachable_on = super::read_str_or_nil(data, &mut pos)?,
                 "port" => port = Some(msgpack::read_msgpack_uint(data, &mut pos)?),
                 "frequency" => frequency = Some(msgpack::read_msgpack_uint(data, &mut pos)?),
                 "bandwidth" => bandwidth = Some(msgpack::read_msgpack_uint(data, &mut pos)?),
                 "sf" => sf = Some(msgpack::read_msgpack_uint(data, &mut pos)?),
                 "cr" => cr = Some(msgpack::read_msgpack_uint(data, &mut pos)?),
-                "config_entry" => config_entry = Some(read_str(data, &mut pos)?),
+                "config_entry" => config_entry = super::read_str_or_nil(data, &mut pos)?,
+                "impl_name" => impl_name = super::read_str_or_nil(data, &mut pos)?,
+                "version" => impl_version = super::read_str_or_nil(data, &mut pos)?,
+                "dst_cost" => dst_cost = super::read_cost_or_nil(data, &mut pos)?,
+                "pr_cost" => pr_cost = super::read_cost_or_nil(data, &mut pos)?,
                 "discovery_hash" => discovery_hash = Some(read_bin_array(data, &mut pos)?),
                 "discovered" => discovered = Some(msgpack::read_float64(data, &mut pos)?),
                 "last_heard" => last_heard = Some(msgpack::read_float64(data, &mut pos)?),
@@ -389,6 +433,10 @@ impl DiscoveredInterfaceRecord {
             sf,
             cr,
             config_entry,
+            impl_name,
+            impl_version,
+            dst_cost,
+            pr_cost,
             discovery_hash: discovery_hash?,
             discovered: discovered.unwrap_or(received),
             last_heard: last_heard.unwrap_or(received),
@@ -548,6 +596,7 @@ mod tests {
             ifac_netname: None,
             ifac_netkey: None,
             discovery_hash: [0x22; STAMP_SIZE],
+            ..Default::default()
         }
     }
 
@@ -572,6 +621,7 @@ mod tests {
             ifac_netname: None,
             ifac_netkey: None,
             discovery_hash: [0x44; STAMP_SIZE],
+            ..Default::default()
         }
     }
 
@@ -671,5 +721,56 @@ mod tests {
         assert!(!rec.should_remove(THRESHOLD_STALE + 1.0));
         assert!(rec.should_remove(THRESHOLD_REMOVE + 1.0));
         assert_eq!(DiscoveryStatus::Available.code(), 1000);
+    }
+
+    #[test]
+    fn rns_161_record_round_trips_and_tolerates_python_float_value_and_nils() {
+        let mut di = backbone_di();
+        di.impl_name = Some("RNS".to_string());
+        di.impl_version = Some("1.6.1".to_string());
+        di.dst_cost = Some(23.5);
+        di.pr_cost = Some(15.80078125);
+        let rec = DiscoveredInterfaceRecord::from_discovered(&di, 1, 1700.0, 1700.0, 1700.0, 0);
+        let bytes = rec.encode_msgpack();
+        let decoded = DiscoveredInterfaceRecord::decode_msgpack(&bytes).expect("roundtrip 1.6.1");
+        assert_eq!(decoded, rec);
+
+        // Construct a persisted map mirroring Python 1.6.1 where "value" is float64
+        // and optional metadata keys are written as msgpack nil (0xc0).
+        let mut raw = Vec::new();
+        write_map_header(&mut raw, 17);
+        let mut kv = |k: &str, f: fn(&mut Vec<u8>)| {
+            msgpack::write_str(&mut raw, k);
+            f(&mut raw);
+        };
+        kv("type", |b| msgpack::write_str(b, "BackboneInterface"));
+        kv("transport", |b| msgpack::write_bool(b, true));
+        kv("name", |b| msgpack::write_str(b, "Hub"));
+        kv("received", |b| msgpack::write_float64(b, 1700.0));
+        kv("stamp", |b| msgpack::write_bin(b, &[0x33; STAMP_SIZE]));
+        kv("value", |b| msgpack::write_float64(b, 20.625));
+        kv("transport_id", |b| {
+            msgpack::write_str(b, "abababababababababababababababab")
+        });
+        kv("network_id", |b| {
+            msgpack::write_str(b, "abababababababababababababababab")
+        });
+        kv("latitude", msgpack::write_nil);
+        kv("longitude", msgpack::write_nil);
+        kv("height", msgpack::write_nil);
+        kv("config_entry", msgpack::write_nil);
+        kv("impl_name", msgpack::write_nil);
+        kv("version", msgpack::write_nil);
+        kv("dst_cost", msgpack::write_nil);
+        kv("pr_cost", msgpack::write_nil);
+        kv("discovery_hash", |b| msgpack::write_bin(b, &[0x44; STAMP_SIZE]));
+
+        let parsed = DiscoveredInterfaceRecord::decode_msgpack(&raw)
+            .expect("Python 1.6.1 persisted record with float value and nils must decode");
+        assert_eq!(parsed.value, 20);
+        assert_eq!(parsed.impl_name, None);
+        assert_eq!(parsed.impl_version, None);
+        assert_eq!(parsed.dst_cost, None);
+        assert_eq!(parsed.pr_cost, None);
     }
 }

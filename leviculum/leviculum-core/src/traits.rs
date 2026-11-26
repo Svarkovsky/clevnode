@@ -523,6 +523,14 @@ pub trait Storage {
     /// Return all destination hashes in the announce table
     fn announce_keys(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]>;
 
+    /// Earliest pending announce retransmit timestamp, or `None` if none scheduled.
+    fn earliest_announce_retransmit(&self) -> Option<u64> {
+        self.announce_keys()
+            .into_iter()
+            .filter_map(|k| self.get_announce(&k).and_then(|e| e.retransmit_at_ms))
+            .min()
+    }
+
     // Announce Cache
     /// Get cached raw announce bytes for a destination
     fn get_announce_cache(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> Option<&Vec<u8>>;
@@ -675,6 +683,11 @@ pub trait Storage {
     /// Used by the retry mechanism to iterate entries without exposing
     /// the internal collection.
     fn discovery_path_request_dest_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]>;
+
+    /// Whether any discovery path request is currently pending.
+    fn has_discovery_path_requests(&self) -> bool {
+        !self.discovery_path_request_dest_hashes().is_empty()
+    }
 
     // Sender-Side Ratchet Keys (Destination private keys)
     /// Persist serialized ratchet private keys for a destination.

@@ -666,6 +666,9 @@ impl leviculum_core::traits::Storage for Storage {
     fn announce_keys(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         self.inner.announce_keys()
     }
+    fn earliest_announce_retransmit(&self) -> Option<u64> {
+        self.inner.earliest_announce_retransmit()
+    }
 
     // Announce Cache
     fn get_announce_cache(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> Option<&Vec<u8>> {
@@ -971,6 +974,10 @@ impl leviculum_core::traits::Storage for Storage {
 
     fn discovery_path_request_dest_hashes(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         self.inner.discovery_path_request_dest_hashes()
+    }
+
+    fn has_discovery_path_requests(&self) -> bool {
+        self.inner.has_discovery_path_requests()
     }
 
     // Sender-Side Ratchet Keys (write-through to disk)

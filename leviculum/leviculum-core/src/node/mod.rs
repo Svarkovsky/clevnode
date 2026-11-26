@@ -2432,16 +2432,25 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
     /// (Codeberg #64). Called by the driver on a tunnel interface's connect and
     /// every reconnect. Draws a fresh anti-replay `random_hash` from the node
     /// RNG and delegates to the transport. A no-op for non-tunnel interfaces.
-    pub fn send_tunnel_synthesize(&mut self, id: usize) -> crate::transport::TickOutput {
+    fn emit_tunnel_synthesize(&mut self, id: usize, reverse: bool) {
         let mut random_hash = [0u8; crate::tunnel::SYNTH_RANDHASH_LEN];
         self.rng.fill_bytes(&mut random_hash);
-        if let Err(e) = self.transport.send_tunnel_synthesize(id, &random_hash) {
+        let res = if reverse {
+            self.transport.send_tunnel_synthesize_reverse(id, &random_hash)
+        } else {
+            self.transport.send_tunnel_synthesize(id, &random_hash)
+        };
+        if let Err(e) = res {
             crate::tracing::warn!(
                 "Failed to send tunnel synthesize on interface {}: {}",
                 id,
                 e
             );
         }
+    }
+
+    pub fn send_tunnel_synthesize(&mut self, id: usize) -> crate::transport::TickOutput {
+        self.emit_tunnel_synthesize(id, false);
         self.process_events_and_actions()
     }
 
@@ -3763,6 +3772,10 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
                 self.events.push(NodeEvent::PathRequestReceived {
                     destination_hash: DestinationHash::new(destination_hash),
                 });
+            }
+
+            TransportEvent::ReverseTunnelSynthesize { interface_index } => {
+                self.emit_tunnel_synthesize(interface_index, true);
             }
         }
     }
@@ -11669,5 +11682,66 @@ mod tests {
             .iter()
             .any(|e| matches!(e, NodeEvent::RequestTimedOut { .. }));
         assert!(!has_timeout);
+    }
+
+    #[test]
+    fn test_nodecore_reverse_tunnel_synthesize_roundtrip() {
+        use crate::transport::InterfaceId;
+        use crate::tunnel::{SynthesizePayload, TunnelExtInfo};
+
+        let srv_ext = TunnelExtInfo {
+            impl_name: "clevnode".into(),
+            impl_version: "0.1.3-dev".into(),
+            transport_enabled: true,
+            dst_cost: 0.0,
+            pr_cost: 0.0,
+        };
+        let cli_ext = TunnelExtInfo {
+            impl_name: "RNS".into(),
+            impl_version: "1.6.1".into(),
+            transport_enabled: true,
+            dst_cost: 23.5,
+            pr_cost: 15.8,
+        };
+
+        let mut cli = NodeCoreBuilder::new()
+            .enable_transport(true)
+            .tunnel_ext_info(Some(cli_ext))
+            .build(OsRng, MockClock::new(TEST_TIME_MS), MemoryStorage::with_defaults());
+        cli.register_tunnel_interface(0, crate::crypto::full_hash(b"cli"));
+        let cli_out = cli.send_tunnel_synthesize(0);
+        let cli_bytes = match &cli_out.actions[0] {
+            crate::transport::Action::SendPacket { data, .. } => data.clone(),
+            other => panic!("expected SendPacket, got {:?}", other),
+        };
+
+        let mut srv = NodeCoreBuilder::new()
+            .enable_transport(true)
+            .tunnel_ext_info(Some(srv_ext.clone()))
+            .build(OsRng, MockClock::new(TEST_TIME_MS), MemoryStorage::with_defaults());
+        srv.register_tunnel_interface(7, crate::crypto::full_hash(b"tcp_server/127.0.0.1:9999"));
+
+        // Inbound synthesis yields reverse SendPacket in the exact same TickOutput.
+        let srv_out = srv.handle_packet(InterfaceId(7), &cli_bytes);
+        let rev_bytes = srv_out
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                crate::transport::Action::SendPacket { iface, data, .. }
+                    if *iface == InterfaceId(7) =>
+                {
+                    Some(data.clone())
+                }
+                _ => None,
+            })
+            .expect("server must emit reverse tunnel.synthesize in the same TickOutput");
+
+        let rev_pkt = crate::packet::Packet::unpack(&rev_bytes).unwrap();
+        let rev_parsed = SynthesizePayload::parse(rev_pkt.data.as_slice()).unwrap();
+        assert_eq!(TunnelExtInfo::decode(rev_parsed.ext_payload), Some(srv_ext));
+
+        // Client does not ping-pong when receiving the reverse packet back.
+        let cli_reply = cli.handle_packet(InterfaceId(0), &rev_bytes);
+        assert!(cli_reply.actions.is_empty(), "must not ping-pong reverse synthesis");
     }
 }

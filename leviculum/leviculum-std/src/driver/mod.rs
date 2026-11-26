@@ -725,6 +725,10 @@ pub(crate) fn register_dynamic_interface(
     }
     core.set_interface_mode(iface_idx, info.mode);
     core.set_interface_kind(iface_idx, info.kind);
+    if !info.is_local_client && matches!(info.kind, leviculum_core::traits::InterfaceKind::Tcp) {
+        let interface_hash = leviculum_core::crypto::full_hash(info.name.as_bytes());
+        core.register_tunnel_interface(iface_idx, interface_hash);
+    }
     let ingress_on = info.ingress_control.unwrap_or(false);
     core.set_interface_ingress_control(iface_idx, ingress_on);
     if let Some(ifac) = &info.ifac {
@@ -1302,9 +1306,10 @@ impl ReticulumNode {
         // (encrypted network) or the node identity (plaintext). Snapshot the
         // node's transport identity hash + transport-enabled flag for the
         // descriptors while the lock is held.
-        let (dest_hash, transport_id, transport_enabled) = {
+        let (dest_hash, transport_id, transport_enabled, ext_info) = {
             let mut core = self.inner.lock_recover();
             let transport_enabled = core.transport_config().enable_transport;
+            let ext_info = core.transport_config().tunnel_ext_info.clone();
             let transport_id: [u8; TRUNCATED_HASHBYTES] = *core.identity().hash();
             let dest_identity: leviculum_core::Identity = match &network_identity {
                 Some(id) => (**id).clone(),
@@ -1325,12 +1330,18 @@ impl ReticulumNode {
             };
             let dest_hash = *dest.hash();
             core.register_destination(dest);
-            (dest_hash, transport_id, transport_enabled)
+            (dest_hash, transport_id, transport_enabled, ext_info)
         };
 
         let mut rng = rand_core::OsRng;
         let mut jobs = Vec::new();
-        for (cfg, desc) in discoverable {
+        for (cfg, mut desc) in discoverable {
+            if let Some(ref ext) = ext_info {
+                desc.transport_impl = Some(ext.impl_name.clone());
+                desc.transport_vers = Some(ext.impl_version.clone());
+                desc.dst_cost = Some(ext.dst_cost);
+                desc.pr_cost = Some(ext.pr_cost);
+            }
             let interval =
                 Duration::from_secs(crate::discovery::resolve_announce_interval_secs(cfg));
             let app_data = if cfg.discovery_encrypt {
@@ -3859,7 +3870,7 @@ async fn run_event_loop(
                 (output, now_ms)
             };
             if let Some(deadline_ms) = output.next_deadline_ms {
-                let delta = deadline_ms.saturating_sub(now_ms);
+                let delta = deadline_ms.saturating_sub(now_ms).max(10);
                 let wake_at = tokio::time::Instant::now() + Duration::from_millis(delta);
                 if wake_at < next_poll {
                     next_poll = wake_at;
@@ -4191,7 +4202,7 @@ async fn run_event_loop(
                 let interval = match next {
                     Some(deadline_ms) => {
                         let delta = deadline_ms.saturating_sub(now_ms);
-                        Duration::from_millis(delta.clamp(1, 1000))
+                        Duration::from_millis(delta.clamp(10, 1000))
                     }
                     None => Duration::from_secs(1),
                 };
@@ -4777,17 +4788,28 @@ fn dispatch_output(
     core_processor: Option<&mut processor::ProcessorSlot>,
 ) -> Option<Duration> {
     // Drain retry queues before dispatching new actions
+    let had_retries = !retry_queues.is_empty();
     let drain_now_ms = inner.lock_recover().now_ms();
-    drain_retry_queues(retry_queues, registry, drain_now_ms);
+    if had_retries {
+        drain_retry_queues(retry_queues, registry, drain_now_ms);
+    }
 
     // Dispatch new actions to interfaces (protocol logic in core)
-    let mut ifaces: Vec<&mut dyn leviculum_core::traits::Interface> = registry
-        .handles_mut_slice()
-        .iter_mut()
-        .map(|h| h as &mut dyn leviculum_core::traits::Interface)
-        .collect();
-    let result =
-        leviculum_core::transport::dispatch_actions(&mut ifaces, output.actions, ifac_configs);
+    let had_actions = !output.actions.is_empty();
+    let result = if had_actions {
+        let mut ifaces: Vec<&mut dyn leviculum_core::traits::Interface> = registry
+            .handles_mut_slice()
+            .iter_mut()
+            .map(|h| h as &mut dyn leviculum_core::traits::Interface)
+            .collect();
+        leviculum_core::transport::dispatch_actions(&mut ifaces, output.actions, ifac_configs)
+    } else {
+        leviculum_core::transport::DispatchResult {
+            retries: Vec::new(),
+            errors: Vec::new(),
+            drops: Vec::new(),
+        }
+    };
 
     // Log dispatch errors.
     //
@@ -4876,7 +4898,13 @@ fn dispatch_output(
     // path; max_airtime_ms feeds the jitter-window helper that
     // scales announce retry randomness with the slowest link's
     // airtime.
-    push_interface_state(registry, inner);
+    //
+    // Fast path for unpaced TCP/UDP nodes: when no actions were dispatched,
+    // no retries drained, and no interface carries an airtime credit bucket,
+    // `next_slot_ms` cannot have changed and defaults to `now_ms` in core.
+    if had_actions || had_retries || registry.handles().iter().any(|h| h.credit.is_some()) {
+        push_interface_state(registry, inner);
+    }
 
     // Remote-management `/status` responder (Codeberg #86). Runs even in
     // daemon mode: it consumes `RequestReceived` straight from the raw
@@ -5258,8 +5286,8 @@ fn drain_retry_queues(
 /// driver; called from `dispatch_output`.
 fn push_interface_state(registry: &mut InterfaceRegistry, inner: &Arc<Mutex<StdNodeCore>>) {
     use leviculum_core::traits::Interface;
-    let now_ms = inner.lock_recover().now_ms();
     let mut core = inner.lock_recover();
+    let now_ms = core.now_ms();
     for handle in registry.handles_mut_slice().iter_mut() {
         let mtu = handle.mtu();
         let iface_idx = handle.id().0;
@@ -5748,6 +5776,7 @@ mod tests {
             ifac_netname: ifac_netname.map(str::to_string),
             ifac_netkey: ifac_netkey.map(str::to_string),
             discovery_hash: [seed; 32],
+            ..Default::default()
         };
         DiscoveredInterfaceRecord::from_discovered(&di, 1, 1000.0, 1000.0, 1000.0, 0)
     }

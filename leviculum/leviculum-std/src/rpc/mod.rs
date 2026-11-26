@@ -1307,6 +1307,7 @@ mod tests {
             ifac_netname: None,
             ifac_netkey: None,
             discovery_hash: [0x22; STAMP_SIZE],
+            ..Default::default()
         };
         // Persist at the current wall-clock so the server's query (which uses
         // real `now`) sees the record as fresh rather than expired.

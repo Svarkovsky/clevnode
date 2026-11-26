@@ -150,6 +150,20 @@ pub struct ReticulumConfig {
     /// #107).
     #[serde(default = "default_discovery_job_interval_secs")]
     pub discovery_job_interval_secs: u64,
+    /// Optional RNS 1.6.x transport implementation identifier advertised on
+    /// discovery announces and tunnel synthesis (`0xFD`, e.g. `"leviculum"`).
+    /// `None` (default) keeps implementation metadata omitted on the wire.
+    #[serde(default)]
+    pub transport_impl: Option<String>,
+    /// Optional RNS 1.6.x version override for `0xFC`. When `transport_impl`
+    /// is set and `transport_vers` is `None`, defaults to the crate version.
+    #[serde(default)]
+    pub transport_vers: Option<String>,
+    /// Optional RNS 1.6.x minimum destination stamp cost threshold used when
+    /// validating and stripping incoming announce `0xC1` `ext_payload`s
+    /// (default `23.5`). Parsed from `[reticulum]` or `[stamps]`.
+    #[serde(default)]
+    pub destination_cost: Option<f64>,
 }
 
 /// Default discovery announcer job interval (seconds), Python
@@ -219,6 +233,9 @@ impl Default for ReticulumConfig {
             autoconnect_discovered_interfaces: 0,
             network_identity: None,
             discovery_job_interval_secs: DEFAULT_DISCOVERY_JOB_INTERVAL_SECS,
+            transport_impl: None,
+            transport_vers: None,
+            destination_cost: None,
         }
     }
 }
@@ -532,6 +549,12 @@ pub struct InterfaceConfig {
     /// Run the advertising + GATT-server peripheral role (reference
     /// `enable_peripheral`, default on).
     pub enable_peripheral: Option<bool>,
+    /// Original configured interface type preserved across normalization (e.g.
+    /// `"BackboneInterface"` before `normalize_backbone_interface` rewrites
+    /// `interface_type` to `"TCPServerInterface"`), used on discovery announces
+    /// so RNS peers recognize and auto-connect to `BackboneInterface` hubs.
+    #[serde(default)]
+    pub discovery_interface_type: Option<String>,
 }
 
 /// A single vport subinterface of an `RNodeMultiInterface`, parsed from a
@@ -670,6 +693,7 @@ impl Default for InterfaceConfig {
             discovery_interval: None,
             enable_central: None,
             enable_peripheral: None,
+            discovery_interface_type: None,
         }
     }
 }

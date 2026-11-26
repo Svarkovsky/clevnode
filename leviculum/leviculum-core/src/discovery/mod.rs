@@ -85,6 +85,10 @@ const KEY_CHANNEL: u64 = 0x0E;
 /// Optional on the wire and not surfaced by us yet; listed here so the field is
 /// accounted for rather than merely swept up by the unknown-key arm.
 const KEY_OP_ADDR: u64 = 0xF0;
+const KEY_PR_COST: u64 = 0xFA;
+const KEY_DST_COST: u64 = 0xFB;
+const KEY_TRANSPORT_VERS: u64 = 0xFC;
+const KEY_TRANSPORT_IMPL: u64 = 0xFD;
 const KEY_TRANSPORT_ID: u64 = 0xFE;
 const KEY_NAME: u64 = 0xFF;
 
@@ -139,6 +143,15 @@ pub struct InterfaceDescriptor {
     pub ifac_netname: Option<String>,
     /// IFAC network key, published only when both IFAC fields are set.
     pub ifac_netkey: Option<String>,
+    /// Optional implementation identifier (`0xFD`, RNS 1.6.x `TRANSPORT_IMPL`).
+    /// When `None`, no 1.6.x metadata keys are emitted (silent by default).
+    pub transport_impl: Option<String>,
+    /// Optional implementation version (`0xFC`, RNS 1.6.x `TRANSPORT_VERS`).
+    pub transport_vers: Option<String>,
+    /// Optional announced destination stamp cost (`0xFB`, RNS 1.6.x `DST_COST`).
+    pub dst_cost: Option<f64>,
+    /// Optional announced path-request stamp cost (`0xFA`, RNS 1.6.x `PR_COST`).
+    pub pr_cost: Option<f64>,
 }
 
 /// A validated discovery announce, surfaced to higher layers.
@@ -148,7 +161,7 @@ pub struct InterfaceDescriptor {
 /// later sub-tasks. This is the event a received-and-validated announce
 /// produces; sub-task (c) turns it into a persistent registry entry and (b)
 /// drives auto-connect from it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiscoveredInterface {
     /// Interface type name.
     pub interface_type: String,
@@ -186,6 +199,14 @@ pub struct DiscoveredInterface {
     pub ifac_netname: Option<String>,
     /// IFAC network key, if present.
     pub ifac_netkey: Option<String>,
+    /// Announced implementation identifier (`0xFD`), if present (RNS 1.6.x).
+    pub impl_name: Option<String>,
+    /// Announced implementation version (`0xFC`), if present (RNS 1.6.x).
+    pub impl_version: Option<String>,
+    /// Announced destination stamp cost (`0xFB`), if present (RNS 1.6.x).
+    pub dst_cost: Option<f64>,
+    /// Announced path-request stamp cost (`0xFA`), if present (RNS 1.6.x).
+    pub pr_cost: Option<f64>,
     /// Stable per-endpoint hash: `full_hash(hex(transport_id) + name)`.
     pub discovery_hash: [u8; STAMP_SIZE],
 }
@@ -221,6 +242,40 @@ fn encode_info(
     msgpack::write_uint(&mut body, KEY_TRANSPORT_ID);
     msgpack::write_bin(&mut body, transport_id);
     count += 1;
+
+    if let Some(impl_name) = desc
+        .transport_impl
+        .as_deref()
+        .map(sanitize)
+        .filter(|s| !s.is_empty())
+    {
+        msgpack::write_uint(&mut body, KEY_TRANSPORT_IMPL);
+        msgpack::write_str(&mut body, &impl_name);
+        count += 1;
+
+        if let Some(vers) = desc
+            .transport_vers
+            .as_deref()
+            .map(sanitize)
+            .filter(|s| !s.is_empty())
+        {
+            msgpack::write_uint(&mut body, KEY_TRANSPORT_VERS);
+            msgpack::write_str(&mut body, &vers);
+            count += 1;
+        }
+
+        if let Some(dst_cost) = desc.dst_cost {
+            msgpack::write_uint(&mut body, KEY_DST_COST);
+            msgpack::write_float64(&mut body, crate::stamps::quantize_cost(dst_cost));
+            count += 1;
+        }
+
+        if let Some(pr_cost) = desc.pr_cost {
+            msgpack::write_uint(&mut body, KEY_PR_COST);
+            msgpack::write_float64(&mut body, crate::stamps::quantize_cost(pr_cost));
+            count += 1;
+        }
+    }
 
     msgpack::write_uint(&mut body, KEY_NAME);
     match &desc.name {
@@ -414,6 +469,24 @@ fn read_float_or_nil(data: &[u8], pos: &mut usize) -> Option<Option<f64>> {
     Some(Some(msgpack::read_float64(data, pos)?))
 }
 
+/// Read an optional stamp cost (nil, msgpack float32/float64, or uint),
+/// quantized onto the RNS Q8.8 fixed-point grid.
+fn read_cost_or_nil(data: &[u8], pos: &mut usize) -> Option<Option<f64>> {
+    let saved = *pos;
+    if data.get(saved) == Some(&0xc0) {
+        *pos += 1;
+        return Some(None);
+    }
+    if let Some(val) = msgpack::read_float64(data, pos) {
+        return Some(Some(crate::stamps::quantize_cost(val)));
+    }
+    *pos = saved;
+    if let Some(val) = msgpack::read_msgpack_uint(data, pos) {
+        return Some(Some(crate::stamps::quantize_cost(val as f64)));
+    }
+    None
+}
+
 /// Decode and validate a discovery announce `app_data`.
 ///
 /// This is the "receive + validate + surface" half: recompute the workblock
@@ -501,12 +574,21 @@ fn parse_announce_app_data_inner(
     let stamp: [u8; STAMP_SIZE] = body[split..].try_into().ok()?;
 
     let infohash = full_hash(packed);
-    let workblock = stamp::stamp_workblock(&infohash, WORKBLOCK_EXPAND_ROUNDS);
-    if !stamp::stamp_valid(&stamp, required_value, &workblock) {
-        return None;
-    }
-    let value = stamp::stamp_value(&workblock, &stamp);
-    if value < required_value {
+    // Discovery.py 1.6.1: try non-expanded workblock (`expand_rounds = 0`,
+    // which in RNS.Stamps returns `infohash` verbatim) first, falling back to
+    // the 20-round HKDF expanded workblock.
+    let (value, valid) = if stamp::stamp_valid(&stamp, required_value, &infohash) {
+        let value = stamp::stamp_value(&infohash, &stamp);
+        (value, value >= required_value)
+    } else {
+        let workblock = stamp::stamp_workblock(&infohash, WORKBLOCK_EXPAND_ROUNDS);
+        if !stamp::stamp_valid(&stamp, required_value, &workblock) {
+            return None;
+        }
+        let value = stamp::stamp_value(&workblock, &stamp);
+        (value, value >= required_value)
+    };
+    if !valid {
         return None;
     }
 
@@ -529,6 +611,10 @@ fn parse_announce_app_data_inner(
     let mut codingrate: Option<u64> = None;
     let mut ifac_netname: Option<String> = None;
     let mut ifac_netkey: Option<String> = None;
+    let mut impl_name: Option<String> = None;
+    let mut impl_version: Option<String> = None;
+    let mut dst_cost: Option<f64> = None;
+    let mut pr_cost: Option<f64> = None;
 
     for _ in 0..count {
         let key = msgpack::read_msgpack_uint(packed, &mut pos)?;
@@ -542,6 +628,10 @@ fn parse_announce_app_data_inner(
                 let bytes = msgpack::read_msgpack_bin(packed, &mut pos)?;
                 transport_id = Some(bytes.try_into().ok()?);
             }
+            KEY_TRANSPORT_IMPL => impl_name = read_str_or_nil(packed, &mut pos)?,
+            KEY_TRANSPORT_VERS => impl_version = read_str_or_nil(packed, &mut pos)?,
+            KEY_DST_COST => dst_cost = read_cost_or_nil(packed, &mut pos)?,
+            KEY_PR_COST => pr_cost = read_cost_or_nil(packed, &mut pos)?,
             KEY_NAME => name = Some(read_str_or_nil(packed, &mut pos)?),
             KEY_LATITUDE => latitude = Some(read_float_or_nil(packed, &mut pos)?),
             KEY_LONGITUDE => longitude = Some(read_float_or_nil(packed, &mut pos)?),
@@ -604,6 +694,10 @@ fn parse_announce_app_data_inner(
         codingrate,
         ifac_netname,
         ifac_netkey,
+        impl_name,
+        impl_version,
+        dst_cost,
+        pr_cost,
         discovery_hash,
     })
 }

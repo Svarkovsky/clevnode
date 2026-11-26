@@ -386,12 +386,76 @@ pub struct ReceivedAnnounce {
     ratchet: Option<[u8; RATCHET_SIZE]>,
     /// Ed25519 signature
     signature: [u8; ED25519_SIGNATURE_SIZE],
-    /// Application-specific data
-    app_data: Vec<u8>,
+    /// Raw application-specific data from wire (includes trailing RNS 1.6+ ext_payload if any)
+    raw_app_data: Vec<u8>,
+    /// Length of clean application data after stripping validated RNS 1.6+ ext_payload
+    app_data_len: usize,
+    /// Realized destination stamp value (Q8.8 fixed point), if a valid 0xC1 ext_payload was present
+    stamp_value_fp: Option<u32>,
+    /// Announced link-request cost (Q8.8 fixed point), if a valid 0xC1 ext_payload was present
+    lr_cost_fp: Option<u16>,
+}
+
+/// Inspect the trailing 18 bytes of `raw_app_data` for an RNS 1.6+ `0xC1`
+/// extended stamp payload (`Identity.py:848-880`).
+///
+/// The tail is stripped only when the marker, `known_format` check, and
+/// cryptographic stamp check against `min_stamp_cost_fp` all succeed.
+fn parse_announce_ext_payload(
+    destination_hash: &[u8; TRUNCATED_HASHBYTES],
+    public_key: &[u8; IDENTITY_KEY_SIZE],
+    name_hash: &[u8; NAME_HASHBYTES],
+    raw_app_data: &[u8],
+    min_stamp_cost_fp: u16,
+) -> (usize, Option<u32>, Option<u16>) {
+    if raw_app_data.len() < crate::stamps::EXT_PAYLOAD_LEN {
+        return (raw_app_data.len(), None, None);
+    }
+
+    let tail_start = raw_app_data.len() - crate::stamps::EXT_PAYLOAD_LEN;
+    let ext = &raw_app_data[tail_start..];
+    if ext[0] != crate::stamps::EXT_PAYLOAD_MARKER {
+        return (raw_app_data.len(), None, None);
+    }
+
+    // Byte 1 (`ext_flags`) is reserved for future extensions; do not reject
+    // non-zero bits (Identity.py:851).
+    let ext_anchor = ext[crate::stamps::EXT_PAYLOAD_LEN - 1];
+    let ext_extended = (ext_anchor & 0x80) != 0;
+    let ext_lr_cost_m = ext[crate::stamps::EXT_PAYLOAD_LEN - 2];
+    let ext_lr_cost_i = ext_anchor & 0x7F;
+    let lr_cost_fp = crate::stamps::fp_from_be_bytes([ext_lr_cost_i, ext_lr_cost_m]);
+    let known_format = !ext_extended && lr_cost_fp <= crate::stamps::STAMP_COST_CAP_FP;
+    if !known_format {
+        return (raw_app_data.len(), None, None);
+    }
+
+    const MATERIAL_LEN: usize = TRUNCATED_HASHBYTES + IDENTITY_KEY_SIZE + NAME_HASHBYTES;
+    let mut material = [0u8; MATERIAL_LEN];
+    material[..TRUNCATED_HASHBYTES].copy_from_slice(destination_hash);
+    material[TRUNCATED_HASHBYTES..TRUNCATED_HASHBYTES + IDENTITY_KEY_SIZE]
+        .copy_from_slice(public_key);
+    material[TRUNCATED_HASHBYTES + IDENTITY_KEY_SIZE..].copy_from_slice(name_hash);
+
+    let stamp =
+        &ext[crate::stamps::EXT_HEADER_LEN..crate::stamps::EXT_HEADER_LEN + crate::stamps::DST_STAMP_LEN];
+    if crate::stamps::stamp_valid_fp(&material, stamp, min_stamp_cost_fp) {
+        let stamp_val = crate::stamps::stamp_value_fp(&material, stamp);
+        (tail_start, Some(stamp_val), Some(lr_cost_fp))
+    } else {
+        (raw_app_data.len(), None, None)
+    }
 }
 
 impl ReceivedAnnounce {
-    /// Parse an announce from a packet
+    /// Parse an announce from a packet using the default RNS 1.6+ destination
+    /// stamp threshold (`23.5`).
+    pub(crate) fn from_packet(packet: &Packet) -> Result<Self, AnnounceError> {
+        Self::from_packet_with_stamp_cost(packet, crate::stamps::DEFAULT_DESTINATION_COST_FP)
+    }
+
+    /// Parse an announce from a packet, stripping any trailing RNS 1.6+ `0xC1`
+    /// `ext_payload` whose destination stamp meets `min_stamp_cost_fp`.
     ///
     /// Returns an error if the packet is not an announce or the payload is malformed.
     ///
@@ -399,7 +463,10 @@ impl ReceivedAnnounce {
     ///
     /// The `context_flag` in the packet header indicates whether a ratchet is present.
     /// This is the authoritative indicator per the Reticulum protocol specification.
-    pub(crate) fn from_packet(packet: &Packet) -> Result<Self, AnnounceError> {
+    pub(crate) fn from_packet_with_stamp_cost(
+        packet: &Packet,
+        min_stamp_cost_fp: u16,
+    ) -> Result<Self, AnnounceError> {
         if packet.flags.packet_type != PacketType::Announce {
             return Err(AnnounceError::NotAnnounce);
         }
@@ -439,6 +506,15 @@ impl ReceivedAnnounce {
             )
         };
 
+        let raw_app_data = payload[app_data_offset..].to_vec();
+        let (app_data_len, stamp_value_fp, lr_cost_fp) = parse_announce_ext_payload(
+            &packet.destination_hash,
+            &public_key,
+            &name_hash,
+            &raw_app_data,
+            min_stamp_cost_fp,
+        );
+
         Ok(Self {
             destination_hash: DestinationHash::new(packet.destination_hash),
             public_key,
@@ -446,7 +522,10 @@ impl ReceivedAnnounce {
             random_hash,
             ratchet,
             signature,
-            app_data: payload[app_data_offset..].to_vec(),
+            raw_app_data,
+            app_data_len,
+            stamp_value_fp,
+            lr_cost_fp,
         })
     }
 
@@ -485,14 +564,29 @@ impl ReceivedAnnounce {
         &self.signature
     }
 
-    /// Get the app_data
+    /// Get the clean app_data (with any validated RNS 1.6+ `0xC1` stamp tail stripped)
     pub fn app_data(&self) -> &[u8] {
-        &self.app_data
+        &self.raw_app_data[..self.app_data_len]
+    }
+
+    /// Get the raw wire app_data (before stripping any RNS 1.6+ `0xC1` stamp tail)
+    pub fn raw_app_data(&self) -> &[u8] {
+        &self.raw_app_data
+    }
+
+    /// Realized destination stamp value (Q8.8 fixed-point), if validated
+    pub fn stamp_value_fp(&self) -> Option<u32> {
+        self.stamp_value_fp
+    }
+
+    /// Announced link-request cost (Q8.8 fixed-point), if present and valid
+    pub fn lr_cost_fp(&self) -> Option<u16> {
+        self.lr_cost_fp
     }
 
     /// Get app_data as a string if valid UTF-8
     pub fn app_data_string(&self) -> Option<&str> {
-        core::str::from_utf8(&self.app_data).ok()
+        core::str::from_utf8(self.app_data()).ok()
     }
 
     /// Compute the identity hash from the public key
@@ -520,7 +614,7 @@ impl ReceivedAnnounce {
 
     /// Compute the signed data for signature verification
     ///
-    /// Python RNS signs: destination_hash + public_key + name_hash + random_hash + [ratchet] + app_data
+    /// Python RNS signs: destination_hash + public_key + name_hash + random_hash + [ratchet] + raw_app_data
     fn signed_data(&self) -> Vec<u8> {
         build_signed_data(
             self.destination_hash.as_bytes(),
@@ -528,7 +622,7 @@ impl ReceivedAnnounce {
             &self.name_hash,
             &self.random_hash,
             self.ratchet.as_ref(),
-            &self.app_data,
+            &self.raw_app_data,
         )
     }
 
@@ -592,7 +686,7 @@ impl core::fmt::Debug for ReceivedAnnounce {
                 &format_args!("{:02x?}", &self.destination_hash.as_bytes()[..4]),
             )
             .field("has_ratchet", &self.has_ratchet())
-            .field("app_data_len", &self.app_data.len())
+            .field("app_data_len", &self.app_data_len)
             .finish()
     }
 }
@@ -960,5 +1054,63 @@ mod tests {
                 assert_eq!(parsed.is_ok(), len >= boundary);
             }
         }
+    }
+
+    #[test]
+    fn rns_161_ext_payload_strips_after_signature_validation() {
+        // Real packets emitted by Python RNS 1.6.1 (cost >= 9.0, lr_cost = 12.5, with ratchet).
+        let raw_with_name = hex::decode(
+            "010088376b071f13c2de208c25d390bea68d00d71f7f25c8a88b7fafe08ca4f2f275aae0526af0592bd162352e8fa345fac0031ed4ac70de2a0e287d10acd9b6e98c217fd9b12078f394a4b30ae4b8a8c4977a213e6311bcec54ab4fdeb461d41cd8006b0726bd62805bee1984343582dae278535319d2726c6aadba2557828d06b77233984a7c00c16727ac6ee3a6a6c0191fa788f5a0e6ab606479f2b4beece2a5dc2fd4ee00436f72616c204e6f6465c1004a4d01669ebf912a7e5f3e70aa8e800c",
+        )
+        .unwrap();
+        let pkt1 = Packet::unpack(&raw_with_name).unwrap();
+        let cost_8 = crate::stamps::cost_to_fp(8.0);
+        let ann1 = ReceivedAnnounce::from_packet_with_stamp_cost(&pkt1, cost_8).unwrap();
+        ann1.validate().expect("signature covers raw app_data including 0xC1 tail");
+        assert_eq!(ann1.app_data(), b"Coral Node");
+        assert_eq!(ann1.app_data_string(), Some("Coral Node"));
+        assert_eq!(ann1.raw_app_data().len(), b"Coral Node".len() + crate::stamps::EXT_PAYLOAD_LEN);
+        assert_eq!(ann1.lr_cost_fp(), Some(crate::stamps::DEFAULT_LR_COST_FP));
+        assert!(ann1.stamp_value_fp().unwrap() >= cost_8 as u32);
+
+        // When required_cost exceeds the stamp value, the tail is NOT stripped.
+        let ann1_high = ReceivedAnnounce::from_packet_with_stamp_cost(&pkt1, crate::stamps::cost_to_fp(30.0)).unwrap();
+        assert_eq!(ann1_high.app_data(), ann1_high.raw_app_data());
+        assert_eq!(ann1_high.lr_cost_fp(), None);
+
+        // Empty user app_data + 18-byte 0xC1 tail -> clean app_data() must be empty.
+        let raw_empty = hex::decode(
+            "010088376b071f13c2de208c25d390bea68d00d71f7f25c8a88b7fafe08ca4f2f275aae0526af0592bd162352e8fa345fac0031ed4ac70de2a0e287d10acd9b6e98c217fd9b12078f394a4b30ae4b8a8c4977a213e6311bcec54ab4fde61f7e054e7006b0726bd3a965b2ab70c84f2a48b1feb36d9175dcada1f6c979137b7ca806065273c3d5bf121a974a33846892744dfa411e9d0fe300ff7acb3a8defbcb420e6c9546f10ec1004a4d01669ebf912a7e5f3e70aa8e800c",
+        )
+        .unwrap();
+        let pkt2 = Packet::unpack(&raw_empty).unwrap();
+        let ann2 = ReceivedAnnounce::from_packet_with_stamp_cost(&pkt2, cost_8).unwrap();
+        ann2.validate().expect("empty app_data with 0xC1 tail validates");
+        assert!(ann2.app_data().is_empty());
+        assert_eq!(ann2.lr_cost_fp(), Some(crate::stamps::DEFAULT_LR_COST_FP));
+    }
+
+    #[test]
+    fn rns_161_ext_payload_handles_flags_and_extended_anchor_defensively() {
+        let mut raw = hex::decode(
+            "010088376b071f13c2de208c25d390bea68d00d71f7f25c8a88b7fafe08ca4f2f275aae0526af0592bd162352e8fa345fac0031ed4ac70de2a0e287d10acd9b6e98c217fd9b12078f394a4b30ae4b8a8c4977a213e6311bcec54ab4fdeb461d41cd8006b0726bd62805bee1984343582dae278535319d2726c6aadba2557828d06b77233984a7c00c16727ac6ee3a6a6c0191fa788f5a0e6ab606479f2b4beece2a5dc2fd4ee00436f72616c204e6f6465c1004a4d01669ebf912a7e5f3e70aa8e800c",
+        )
+        .unwrap();
+        let cost_8 = crate::stamps::cost_to_fp(8.0);
+
+        // Non-zero reserved ext_flags byte must NOT block stripping (Identity.py:851).
+        let flags_idx = raw.len() - 17;
+        raw[flags_idx] = 0x42;
+        let pkt_flags = Packet::unpack(&raw).unwrap();
+        let ann_flags = ReceivedAnnounce::from_packet_with_stamp_cost(&pkt_flags, cost_8).unwrap();
+        assert_eq!(ann_flags.app_data(), b"Coral Node");
+
+        // Setting ext_extended bit (0x80) in last byte makes known_format false -> tail preserved.
+        let anchor_idx = raw.len() - 1;
+        raw[anchor_idx] |= 0x80;
+        let pkt_ext = Packet::unpack(&raw).unwrap();
+        let ann_ext = ReceivedAnnounce::from_packet_with_stamp_cost(&pkt_ext, cost_8).unwrap();
+        assert_eq!(ann_ext.app_data().len(), b"Coral Node".len() + crate::stamps::EXT_PAYLOAD_LEN);
+        assert_eq!(ann_ext.lr_cost_fp(), None);
     }
 }

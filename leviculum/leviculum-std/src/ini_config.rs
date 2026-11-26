@@ -102,6 +102,7 @@ pub(crate) fn parse_ini(content: &str) -> Result<Config, String> {
                 match current_section.as_str() {
                     "reticulum" => apply_reticulum_key(&mut reticulum, key, value),
                     "logging" => apply_logging_key(&mut reticulum, key, value),
+                    "stamps" => apply_stamps_key(&mut reticulum, key, value),
                     _ => {}
                 }
             }
@@ -309,12 +310,46 @@ fn apply_reticulum_key(config: &mut ReticulumConfig, key: &str, value: &str) {
                 config.network_identity = Some(std::path::PathBuf::from(trimmed));
             }
         }
+        "transport_impl" => {
+            let trimmed = value.trim();
+            config.transport_impl = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        "transport_vers" => {
+            let trimmed = value.trim();
+            config.transport_vers = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        "destination_cost" => {
+            if let Ok(v) = value.trim().parse::<f64>() {
+                if v.is_finite() {
+                    config.destination_cost = Some(v);
+                }
+            }
+        }
         // Tolerate (accept without error) RNS 1.2.2..1.3.5 reticulum-level
         // keys we don't implement: blackhole_update_interval, default_ar_*,
         // egress_control, the ic_*/ic_pr_*/ec_pr_freq ingress/egress-control
         // tuning knobs, etc. An unknown key must never make lnsd reject a
         // config a current rnsd would accept.
         _ => {}
+    }
+}
+
+/// Apply one `key = value` from the `[stamps]` section (RNS 1.6.x).
+fn apply_stamps_key(config: &mut ReticulumConfig, key: &str, value: &str) {
+    if key == "destination_cost" {
+        if let Ok(v) = value.trim().parse::<f64>() {
+            if v.is_finite() {
+                config.destination_cost = Some(v);
+            }
+        }
     }
 }
 
@@ -630,14 +665,19 @@ fn normalize_backbone_interface(iface: &mut InterfaceConfig) {
 
     // Mode dispatch (Reticulum.py:966-972): a BackboneClientInterface is always a
     // client; a plain BackboneInterface with a target host is a client, otherwise
-    // it listens as a server.
+    // it listens as a server. Preserve `"BackboneInterface"` on
+    // `discovery_interface_type` for servers so discovery announces remain
+    // auto-connectable (`AUTOCONNECT_TYPES` / RNS 1.6.1 peers).
     let is_client =
         iface.interface_type == "BackboneClientInterface" || iface.target_host.is_some();
-    iface.interface_type = if is_client {
-        "TCPClientInterface".to_string()
+    if is_client {
+        iface.interface_type = "TCPClientInterface".to_string();
     } else {
-        "TCPServerInterface".to_string()
-    };
+        if iface.discovery_interface_type.is_none() {
+            iface.discovery_interface_type = Some("BackboneInterface".to_string());
+        }
+        iface.interface_type = "TCPServerInterface".to_string();
+    }
 }
 
 /// Parse a ConfigObj boolean value (case-insensitive, like ConfigObj).
@@ -2774,5 +2814,50 @@ loglevel = 4
         assert_eq!(discovered.port, Some(4242));
         assert_eq!(discovered.transport, true);
         assert!(discovered.value >= leviculum_core::discovery::DEFAULT_STAMP_VALUE);
+    }
+
+    #[test]
+    fn test_parse_rns_161_transport_impl_stamps_and_backbone_discovery() {
+        let defaults = parse_ini("[reticulum]\n  enable_transport = yes\n").unwrap();
+        assert_eq!(defaults.reticulum.transport_impl, None);
+        assert_eq!(defaults.reticulum.transport_vers, None);
+        assert_eq!(defaults.reticulum.destination_cost, None);
+
+        let none_impl = parse_ini("[reticulum]\n  transport_impl = none\n").unwrap();
+        assert_eq!(none_impl.reticulum.transport_impl, None);
+
+        let cfg = parse_ini(
+            r#"
+[reticulum]
+  enable_transport = yes
+  transport_impl = leviculum
+  transport_vers = 0.8.1
+
+[stamps]
+  destination_cost = 19.5
+
+[interfaces]
+  [[Backbone Server]]
+    type = BackboneInterface
+    listen_ip = 0.0.0.0
+    port = 4242
+    discoverable = yes
+    reachable_on = hub.example.org
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.reticulum.transport_impl.as_deref(), Some("leviculum"));
+        assert_eq!(cfg.reticulum.transport_vers.as_deref(), Some("0.8.1"));
+        assert_eq!(cfg.reticulum.destination_cost, Some(19.5));
+
+        let bb = cfg.interfaces.get("Backbone Server").expect("Backbone Server");
+        assert_eq!(bb.interface_type, "TCPServerInterface");
+        assert_eq!(bb.discovery_interface_type.as_deref(), Some("BackboneInterface"));
+
+        let desc = crate::discovery::descriptor_from_config(bb).expect("descriptor");
+        assert_eq!(desc.interface_type, "BackboneInterface");
+        assert_eq!(desc.reachable_on.as_deref(), Some("hub.example.org"));
+        assert_eq!(desc.port, Some(4242));
     }
 }

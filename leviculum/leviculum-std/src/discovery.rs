@@ -63,7 +63,10 @@ pub(crate) fn descriptor_from_config(cfg: &InterfaceConfig) -> Option<InterfaceD
         return None;
     }
     let mut desc = InterfaceDescriptor {
-        interface_type: cfg.interface_type.clone(),
+        interface_type: cfg
+            .discovery_interface_type
+            .clone()
+            .unwrap_or_else(|| cfg.interface_type.clone()),
         name: cfg.discovery_name.clone(),
         latitude: cfg.latitude,
         longitude: cfg.longitude,
@@ -274,6 +277,7 @@ mod tests {
             ifac_netname: None,
             ifac_netkey: None,
             discovery_hash: [hash_seed; STAMP_SIZE],
+            ..Default::default()
         }
     }
 

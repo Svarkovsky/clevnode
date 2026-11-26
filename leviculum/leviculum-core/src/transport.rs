@@ -71,8 +71,8 @@ use crate::storage_types::{
 };
 use crate::traits::{Clock, InterfaceKind, InterfaceMode, Storage};
 use crate::tunnel::{
-    build_synthesize_payload, compute_tunnel_id, SynthesizePayload, TunnelEntry, TunnelPathEntry,
-    SYNTH_IFHASH_LEN, SYNTH_RANDHASH_LEN, TUNNEL_ID_LEN, TUNNEL_PATH_TIMEOUT_MS, TUNNEL_TIMEOUT_MS,
+    compute_tunnel_id, SynthesizePayload, TunnelEntry, TunnelPathEntry, SYNTH_IFHASH_LEN,
+    SYNTH_RANDHASH_LEN, TUNNEL_ID_LEN, TUNNEL_PATH_TIMEOUT_MS, TUNNEL_TIMEOUT_MS,
 };
 
 /// Number of announce timestamp samples per interface for frequency computation
@@ -624,6 +624,12 @@ pub struct TransportConfig {
     /// deliberate opt-in gated by an interop A/B and a live check, never a
     /// silent field change.
     pub lrproof_rewrite_on_asymmetry: bool,
+    /// Minimum RNS 1.6+ announce destination stamp cost (Q8.8 fixed point)
+    /// required to strip trailing `0xC1` `ext_payload`.
+    pub destination_cost_fp: u16,
+    /// Optional RNS 1.6+ extended metadata emitted on outbound
+    /// `rnstransport.tunnel.synthesize` packets (`None` = silent pre-1.6 mode).
+    pub tunnel_ext_info: Option<crate::tunnel::TunnelExtInfo>,
 }
 
 impl Default for TransportConfig {
@@ -639,6 +645,8 @@ impl Default for TransportConfig {
             // Default preserves today's field behaviour exactly (rewrite, not
             // drop); the strict reference check is opt-in only (#38).
             lrproof_rewrite_on_asymmetry: true,
+            destination_cost_fp: crate::stamps::DEFAULT_DESTINATION_COST_FP,
+            tunnel_ext_info: None,
         }
     }
 }
@@ -1654,6 +1662,14 @@ pub enum TransportEvent {
         /// Truncated hash identifying the receipt
         packet_hash: [u8; TRUNCATED_HASHBYTES],
     },
+
+    /// A peer initiated RNS 1.6.x tunnel synthesis (`ext_payload` present) and
+    /// needs a reverse `rnstransport.tunnel.synthesize` response on
+    /// `interface_index` so it learns our implementation metadata (`0xFD`..`0xFA`).
+    ReverseTunnelSynthesize {
+        /// Interface on which the peer's tunnel synthesize packet arrived
+        interface_index: usize,
+    },
 }
 
 // Error Types
@@ -2002,6 +2018,11 @@ pub struct Transport<C: Clock, S: Storage> {
     /// *peers* whose paths we restore.
     own_tunnel_ids: BTreeMap<usize, [u8; TUNNEL_ID_LEN]>,
 
+    /// Interfaces on which we have already emitted a `tunnel.synthesize` packet
+    /// (forward initiator OR reverse responder), preventing duplicate / ping-pong
+    /// synthesis on the same live interface (Python `interface.synthesis_emitted`).
+    synthesis_emitted_interfaces: BTreeSet<usize>,
+
     /// Pending I/O actions for the driver (sans-I/O buffer)
     pending_actions: Vec<Action>,
 
@@ -2009,6 +2030,13 @@ pub struct Transport<C: Clock, S: Storage> {
     /// Used to throttle retries to one cycle per DISCOVERY_RETRY_INTERVAL_MS.
     /// Reset to 0 on construction; not a persistent field.
     last_discovery_retry_ms: u64,
+
+    /// Timestamp of the last heavy path/ratchet/cache housekeeping sweep.
+    last_housekeeping_ms: u64,
+
+    /// Set when paths were removed (expiry or interface-down) so stale path
+    /// metadata / announce cache is cleaned promptly on the next poll.
+    path_cleanup_dirty: bool,
 
     /// Interfaces for test use only (not used in production sans-I/O path)
     #[cfg(test)]
@@ -2076,8 +2104,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             tunnels_last_culled_ms: 0,
             tunnel_interface_hashes: BTreeMap::new(),
             own_tunnel_ids: BTreeMap::new(),
+            synthesis_emitted_interfaces: BTreeSet::new(),
             pending_actions: Vec::new(),
             last_discovery_retry_ms: 0,
+            last_housekeeping_ms: 0,
+            path_cleanup_dirty: false,
             #[cfg(test)]
             interfaces: Vec::new(),
         }
@@ -3392,12 +3423,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         // (`schedule_own_announce_retry`) and its local clients'. Gating the
         // deadline but not the scheduler let those entries fire only when
         // some unrelated timer happened to wake the driver first.
-        for key in self.storage.announce_keys() {
-            if let Some(entry) = self.storage.get_announce(&key) {
-                if let Some(retransmit_at) = entry.retransmit_at_ms {
-                    update(retransmit_at);
-                }
-            }
+        if let Some(deadline) = self.storage.earliest_announce_retransmit() {
+            update(deadline);
         }
 
         // Link table expiry deadlines
@@ -3413,7 +3440,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         }
 
         // Discovery path request retry deadline
-        if !self.storage.discovery_path_request_dest_hashes().is_empty() {
+        if self.storage.has_discovery_path_requests() {
             update(self.last_discovery_retry_ms + DISCOVERY_RETRY_INTERVAL_MS);
         }
 
@@ -4160,7 +4187,11 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         &mut self,
         iface_idx: usize,
     ) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
-        self.storage.remove_paths_for_interface(iface_idx)
+        let removed = self.storage.remove_paths_for_interface(iface_idx);
+        if !removed.is_empty() {
+            self.path_cleanup_dirty = true;
+        }
+        removed
     }
 
     /// Remove link table entries referencing a specific interface
@@ -4212,9 +4243,39 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             }
         }
 
+        if !payload.ext_payload.is_empty() {
+            if let Some(ext) = crate::tunnel::TunnelExtInfo::decode(payload.ext_payload) {
+                crate::tracing::debug!(
+                    iface = %self.iface_name(interface_index),
+                    impl_name = %ext.impl_name,
+                    impl_version = %ext.impl_version,
+                    transport = ext.transport_enabled,
+                    dst_cost = ext.dst_cost,
+                    pr_cost = ext.pr_cost,
+                    "Validated RNS 1.6 tunnel synthesis ext_payload"
+                );
+            } else {
+                crate::tracing::trace!(
+                    len = payload.ext_payload.len(),
+                    "Dropped tunnel synthesize with invalid ext_payload"
+                );
+                return;
+            }
+        }
+
         let tunnel_id =
             crate::tunnel::compute_tunnel_id(payload.public_key, payload.interface_hash);
         self.handle_tunnel(interface_index, tunnel_id);
+
+        if !payload.ext_payload.is_empty()
+            && self.config.tunnel_ext_info.is_some()
+            && !self.synthesis_emitted_interfaces.contains(&interface_index)
+            && self.tunnel_interface_hashes.contains_key(&interface_index)
+        {
+            self.events.push(TransportEvent::ReverseTunnelSynthesize {
+                interface_index,
+            });
+        }
     }
 
     /// Establish a new tunnel or restore a reappearing one (Python
@@ -4413,6 +4474,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     pub(crate) fn unregister_tunnel_interface(&mut self, interface_index: usize) {
         self.tunnel_interface_hashes.remove(&interface_index);
         self.own_tunnel_ids.remove(&interface_index);
+        self.synthesis_emitted_interfaces.remove(&interface_index);
     }
 
     /// Initiate the `rnstransport.tunnel.synthesize` handshake toward the peer
@@ -4435,12 +4497,36 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         interface_index: usize,
         random_hash: &[u8; SYNTH_RANDHASH_LEN],
     ) -> Result<Option<[u8; TUNNEL_ID_LEN]>, TransportError> {
+        self.send_tunnel_synthesize_inner(interface_index, random_hash, false)
+    }
+
+    /// Send a reverse `rnstransport.tunnel.synthesize` response toward a peer
+    /// on `interface_index` (Python `synthesize_tunnel(..., reverse=True)`).
+    pub fn send_tunnel_synthesize_reverse(
+        &mut self,
+        interface_index: usize,
+        random_hash: &[u8; SYNTH_RANDHASH_LEN],
+    ) -> Result<Option<[u8; TUNNEL_ID_LEN]>, TransportError> {
+        self.send_tunnel_synthesize_inner(interface_index, random_hash, true)
+    }
+
+    fn send_tunnel_synthesize_inner(
+        &mut self,
+        interface_index: usize,
+        random_hash: &[u8; SYNTH_RANDHASH_LEN],
+        reverse: bool,
+    ) -> Result<Option<[u8; TUNNEL_ID_LEN]>, TransportError> {
         let interface_hash = match self.tunnel_interface_hashes.get(&interface_index) {
             Some(h) => *h,
             None => return Ok(None),
         };
 
-        let payload = match build_synthesize_payload(&self.identity, &interface_hash, random_hash) {
+        let payload = match crate::tunnel::build_synthesize_payload_with_ext(
+            &self.identity,
+            &interface_hash,
+            random_hash,
+            self.config.tunnel_ext_info.as_ref(),
+        ) {
             Ok(p) => p,
             Err(e) => {
                 crate::tracing::warn!(
@@ -4473,12 +4559,16 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.send_on_interface(interface_index, &buf[..len])?;
 
         let tunnel_id = compute_tunnel_id(&self.identity.public_key_bytes(), &interface_hash);
-        self.own_tunnel_ids.insert(interface_index, tunnel_id);
+        self.synthesis_emitted_interfaces.insert(interface_index);
+        if !reverse {
+            self.own_tunnel_ids.insert(interface_index, tunnel_id);
+        }
 
         crate::tracing::debug!(
             event = "TUNNEL_SYNTHESIZE_SENT",
             tunnel = %HexShort(&tunnel_id[..]),
             iface = %self.iface_name(interface_index),
+            reverse = reverse,
         );
         Ok(Some(tunnel_id))
     }
@@ -4549,9 +4639,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         let now = self.clock.now_ms();
         let is_path_response = packet.context == PacketContext::PathResponse;
 
-        // Parse announce
-        let announce =
-            ReceivedAnnounce::from_packet(&packet).map_err(TransportError::AnnounceError)?;
+        // Parse announce (stripping trailing RNS 1.6+ 0xC1 ext_payload when valid)
+        let announce = ReceivedAnnounce::from_packet_with_stamp_cost(
+            &packet,
+            self.config.destination_cost_fp,
+        )
+        .map_err(TransportError::AnnounceError)?;
 
         // Codeberg #67: drop announces from blackholed identities. The announce
         // carries the identity's public key, so the identity hash
@@ -8294,18 +8387,24 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     }
 
     /// Fresh hops=0 path request bytes for forwarding or re-origination
-    /// (Python `Transport.request_path`, Transport.py:2783-2784: dest_hash
-    /// + own identity hash when transport is enabled + tag).
+    /// (Python `Transport.request_path`, Transport.py:3919-3925: dest_hash
+    /// + own identity hash when transport is enabled + tag + optional 16-byte
+    /// RNS 1.6+ `ext_payload`).
     fn build_forwarded_path_request(
         &self,
         requested_hash: &[u8; TRUNCATED_HASHBYTES],
         tag: &[u8; TRUNCATED_HASHBYTES],
+        ext_payload: Option<&[u8]>,
     ) -> Result<Vec<u8>, TransportError> {
         let pr_data = if self.config.enable_transport {
-            let mut d = Vec::with_capacity(48);
+            let ext_len = ext_payload.map_or(0, |e| e.len());
+            let mut d = Vec::with_capacity(48 + ext_len);
             d.extend_from_slice(requested_hash);
             d.extend_from_slice(self.identity.hash());
             d.extend_from_slice(tag);
+            if let Some(ext) = ext_payload {
+                d.extend_from_slice(ext);
+            }
             d
         } else {
             let mut d = Vec::with_capacity(32);
@@ -8340,23 +8439,21 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         packet: Packet,
         interface_index: usize,
     ) -> Result<(), TransportError> {
+        const PR_LENGTH: usize = TRUNCATED_HASHBYTES * 3;
+        const PR_STAMPED_LENGTH: usize = PR_LENGTH + crate::stamps::PR_EXT_PAYLOAD_LEN;
+
         let data = packet.data.as_slice();
 
-        // Path request format: dest_hash(16) + [transport_id(16)] + tag(16)
-        // Minimum: dest_hash(16) + tag(16) = 32 bytes
-        //
-        // Deliberate deviation (#169 audit): Python slices variable-length
-        // tags (`path_request_handler`, Transport.py:2882-2891: tag =
-        // data[32:] or data[16:], truncated to the FIRST 16 bytes) and so
-        // answers 17..31-byte short-tag requests, where we require the
-        // conformant 32/48-byte layouts and take the LAST 16 bytes as tag.
-        // Both stacks emit exactly 32 or 48 bytes (`Transport.request_path`,
-        // Transport.py:2554-2568), so the divergent inputs are only
-        // producible by a non-reference sender; a 16-byte (tagless) request
-        // is ignored by both (Python :2908). The tag is a local dedup key
-        // and re-origination echo, never parsed by peers.
+        // Path request format:
+        // - 32 bytes: dest_hash(16) + tag(16) (non-transport / legacy)
+        // - 48 bytes: dest_hash(16) + transport_id(16) + tag(16)
+        // - 64 bytes: dest_hash(16) + transport_id(16) + tag(16) + ext_payload(16) (RNS 1.6+)
         if data.len() < 32 {
             crate::tracing::trace!(len = data.len(), "Dropped truncated path request");
+            return Ok(());
+        }
+        if data.len() > PR_STAMPED_LENGTH {
+            crate::tracing::trace!(len = data.len(), "Dropped oversized path request");
             return Ok(());
         }
 
@@ -8369,23 +8466,30 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             self.iface_name(interface_index)
         );
 
-        // Extract tag (last 16 bytes)
-        let tag_start = data.len() - TRUNCATED_HASHBYTES;
-        let mut tag = [0u8; TRUNCATED_HASHBYTES];
-        tag.copy_from_slice(&data[tag_start..]);
-
-        // Extract the requesting transport instance id, present exactly when
-        // the payload is longer than two hashes (Python `path_request_handler`,
-        // Transport.py:2877-2880). Used below to suppress answering a request
-        // that came from our own next hop toward the destination.
-        let requestor_transport_id: Option<[u8; TRUNCATED_HASHBYTES]> =
-            if data.len() > TRUNCATED_HASHBYTES * 2 {
+        let (tag_slice, requestor_transport_id, pr_ext_payload): (
+            &[u8],
+            Option<[u8; TRUNCATED_HASHBYTES]>,
+            Option<&[u8]>,
+        ) = if data.len() == PR_STAMPED_LENGTH {
+            let mut id = [0u8; TRUNCATED_HASHBYTES];
+            id.copy_from_slice(&data[TRUNCATED_HASHBYTES..TRUNCATED_HASHBYTES * 2]);
+            let ext = (data[PR_LENGTH] == crate::stamps::EXT_PAYLOAD_MARKER)
+                .then_some(&data[PR_LENGTH..PR_STAMPED_LENGTH]);
+            (&data[TRUNCATED_HASHBYTES * 2..PR_LENGTH], Some(id), ext)
+        } else {
+            let tag_start = data.len() - TRUNCATED_HASHBYTES;
+            let tid = if data.len() > TRUNCATED_HASHBYTES * 2 {
                 let mut id = [0u8; TRUNCATED_HASHBYTES];
                 id.copy_from_slice(&data[TRUNCATED_HASHBYTES..TRUNCATED_HASHBYTES * 2]);
                 Some(id)
             } else {
                 None
             };
+            (&data[tag_start..], tid, None)
+        };
+
+        let mut tag = [0u8; TRUNCATED_HASHBYTES];
+        tag.copy_from_slice(tag_slice);
 
         // Track incoming path-request frequency on the receiving interface
         // (Codeberg #67 Stage 2a). Mirrors Python Transport.py:2895
@@ -8700,7 +8804,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     .map(|p| p.interface_index)
                     .filter(|&idx| self.is_local_client(idx) && idx != interface_index);
                 if let Some(client_iface) = hosting_client {
-                    let fwd = self.build_forwarded_path_request(&requested_hash, &tag)?;
+                    let fwd =
+                        self.build_forwarded_path_request(&requested_hash, &tag, pr_ext_payload)?;
                     self.record_outgoing_path_request(client_iface);
                     let _ = self.send_on_interface(client_iface, &fwd);
                 }
@@ -8801,7 +8906,8 @@ impl<C: Clock, S: Storage> Transport<C, S> {
                     // Build a fresh path request packet with hops=0
                     // (Python Transport.py:2555-2561). Used for both the
                     // recursive network broadcast and the local-client forward.
-                    let fwd = self.build_forwarded_path_request(&requested_hash, &tag)?;
+                    let fwd =
+                        self.build_forwarded_path_request(&requested_hash, &tag, pr_ext_payload)?;
                     let buf = fwd.as_slice();
                     let len = buf.len();
 
@@ -9034,7 +9140,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         let mut tag = [0u8; TRUNCATED_HASHBYTES];
         tag[..8].copy_from_slice(&now.to_be_bytes());
         tag[8..16].copy_from_slice(&requested_hash[..8]);
-        let fwd = self.build_forwarded_path_request(requested_hash, &tag)?;
+        let fwd = self.build_forwarded_path_request(requested_hash, &tag, None)?;
         for &iface in &targets {
             crate::tracing::debug!(
                 event = "PR_REORIG",
@@ -9078,6 +9184,9 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     // Internal: Periodic Tasks
     fn expire_paths(&mut self, now: u64) {
         let expired = self.storage.expire_paths(now);
+        if !expired.is_empty() {
+            self.path_cleanup_dirty = true;
+        }
         for hash in expired {
             self.events.push(TransportEvent::PathLost {
                 destination_hash: hash,
@@ -9681,19 +9790,34 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// Remove path_states and announce_rate entries for destinations no longer in path_table.
     /// Matches Python Transport.py:601-604, 813-814.
     fn clean_path_states(&mut self) {
+        let now = self.clock.now_ms();
+
+        // Expire discovery path requests past their 15s timeout (O(1) when empty).
+        if self.storage.has_discovery_path_requests() {
+            self.storage.expire_discovery_path_requests(now);
+        }
+
+        // Metadata/ratchet/announce-cache cleanup scans thousands of entries on
+        // public relays; run when paths changed or at most once per 30s.
+        const HOUSEKEEPING_INTERVAL_MS: u64 = 30_000;
+        if !self.path_cleanup_dirty
+            && self.last_housekeeping_ms != 0
+            && now.saturating_sub(self.last_housekeeping_ms) < HOUSEKEEPING_INTERVAL_MS
+        {
+            return;
+        }
+        self.last_housekeeping_ms = now;
+        self.path_cleanup_dirty = false;
+
         self.storage.clean_stale_path_metadata();
 
         // Expire local client dests not refreshed within expiry window.
-        let now = self.clock.now_ms();
         self.storage
             .expire_local_client_known_dests(now, LOCAL_CLIENT_DEST_EXPIRY_MS);
 
         // Expire stale ratchets not refreshed within 30 days.
         self.storage
             .expire_known_ratchets(now, crate::ratchet::EXPIRY_MS);
-
-        // Expire discovery path requests past their 15s timeout.
-        self.storage.expire_discovery_path_requests(now);
 
         // Preserve announce_cache entries for both daemon-owned destinations
         // AND surviving local client destinations (Block C: reconnect
@@ -14106,6 +14230,88 @@ mod tests {
                 TransportEvent::PathRequestReceived { destination_hash, .. } if *destination_hash == dest_hash
             ));
             assert!(found, "48-byte path request should be handled");
+        }
+
+        #[test]
+        fn test_handle_and_relay_64_byte_stamped_path_request() {
+            let mut transport = make_transport_enabled();
+            let idx0 = transport.register_interface(Box::new(MockInterface::new("if0", 1)));
+            let _idx1 = transport.register_interface(Box::new(MockInterface::new("if1", 2)));
+            transport.set_interface_mode(idx0, InterfaceMode::Gateway);
+
+            let local_transport_id = *transport.identity.hash();
+            let path_req_hash = transport.path_request_hash;
+
+            // Real RNS 1.6.1 64-byte stamped path request: dst(16) + tid(16) + tag(16) + ext(16)
+            const PR64_HEX: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20a1a2a3a4a5a6a7a8a9aaabacadaeafb0c1002c0a05d7cfe5cfc8d00121c77c7b";
+            let data: Vec<u8> = (0..PR64_HEX.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&PR64_HEX[i..i + 2], 16).unwrap())
+                .collect();
+            assert_eq!(data.len(), 64);
+
+            let make_pkt = |payload: Vec<u8>| -> Vec<u8> {
+                let packet = Packet {
+                    flags: PacketFlags {
+                        ifac_flag: false,
+                        header_type: HeaderType::Type1,
+                        context_flag: false,
+                        transport_type: TransportType::Broadcast,
+                        dest_type: crate::destination::DestinationType::Plain,
+                        packet_type: PacketType::Data,
+                    },
+                    hops: 0,
+                    transport_id: None,
+                    destination_hash: path_req_hash,
+                    context: PacketContext::None,
+                    data: PacketData::Owned(payload),
+                };
+                let mut buf = [0u8; 500];
+                let len = packet.pack(&mut buf).unwrap();
+                buf[..len].to_vec()
+            };
+
+            let wire = make_pkt(data.clone());
+            transport.process_incoming(0, &wire).unwrap();
+
+            let actions = transport.drain_actions();
+            let broadcasts: Vec<_> = actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Broadcast { data, .. } => Some(data.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(broadcasts.len(), 1, "must relay 64-byte PR once");
+            let fwd = Packet::unpack(&broadcasts[0]).unwrap();
+            let fwd_data = fwd.data.as_slice();
+            assert_eq!(fwd_data.len(), 64, "relayed PR must keep 64-byte length");
+            assert_eq!(&fwd_data[0..16], &data[0..16]);
+            assert_eq!(&fwd_data[16..32], &local_transport_id);
+            assert_eq!(&fwd_data[32..48], &data[32..48], "tag must stay at [32..48]");
+            assert_eq!(
+                &fwd_data[48..64],
+                &data[48..64],
+                "16-byte 0xC1 ext_payload must be preserved verbatim across relays"
+            );
+
+            // Second 64-byte PR with identical tag [32..48] and altered ext_payload [48..64]
+            // must be deduplicated cleanly (proves dedup keys on tag, not ext_payload).
+            let mut dup_data = data.clone();
+            dup_data[63] ^= 0xFF;
+            let dup_wire = make_pkt(dup_data);
+            transport.process_incoming(0, &dup_wire).unwrap();
+            assert!(
+                transport.drain_actions().is_empty(),
+                "duplicate tag in 64-byte PR must be deduplicated"
+            );
+
+            // Oversized > 64-byte PR is dropped silently.
+            let mut over = data;
+            over.push(0x99);
+            let over_wire = make_pkt(over);
+            transport.process_incoming(0, &over_wire).unwrap();
+            assert!(transport.drain_actions().is_empty());
         }
 
         #[test]
@@ -29238,6 +29444,163 @@ mod tunnel_restore_tests {
             "no packet queued for a non-tunnel interface"
         );
         assert_eq!(t.own_tunnel_id(if_a), None);
+    }
+
+    #[test]
+    fn rns_161_tunnel_synthesize_with_ext_payload_roundtrip_and_rejection() {
+        use crate::tunnel::TunnelExtInfo;
+
+        let ext = TunnelExtInfo {
+            impl_name: "leviculum".into(),
+            impl_version: "0.8.1".into(),
+            transport_enabled: true,
+            dst_cost: 0.0,
+            pr_cost: 0.0,
+        };
+
+        // 1) Outbound send with config.tunnel_ext_info set emits signed >176-byte ext packet,
+        // and peer B validates signature + ext_payload and establishes the tunnel.
+        let mut a = Transport::new(
+            TransportConfig {
+                enable_transport: true,
+                tunnel_ext_info: Some(ext.clone()),
+                ..TransportConfig::default()
+            },
+            MockClock::new(TEST_TIME_MS),
+            MemoryStorage::with_defaults(),
+            Identity::generate(&mut OsRng),
+        );
+        let a_if = a.register_interface(Box::new(MockInterface::new("tcp[a->b]", 1)));
+        a.set_interface_name(a_if, "tcp[a->b]".into());
+        a.register_tunnel_interface(a_if, crate::crypto::full_hash(b"tcp_client_ext"));
+        let mut rand = [0u8; SYNTH_RANDHASH_LEN];
+        OsRng.fill_bytes(&mut rand);
+        let tid = a.send_tunnel_synthesize(a_if, &rand).unwrap().unwrap();
+        let raw = take_send_packet(&mut a, a_if);
+        let pkt = Packet::unpack(&raw).unwrap();
+        let parsed = SynthesizePayload::parse(pkt.data.as_slice()).unwrap();
+        assert_eq!(TunnelExtInfo::decode(parsed.ext_payload), Some(ext));
+
+        let mut b = enabled_transport();
+        let b_if = b.register_interface(Box::new(MockInterface::new("tcp[from-a]", 2)));
+        b.set_interface_name(b_if, "tcp[from-a]".into());
+        b.process_incoming(b_if, &raw).unwrap();
+        assert_eq!(b.tunnel_count(), 1);
+        assert_eq!(b.tunnel_path_count(&tid), Some(0));
+
+        // 2) Tampering ext_payload breaks the signature and prevents tunnel creation.
+        let mut bad_sig_raw = raw.clone();
+        let last = bad_sig_raw.len() - 1;
+        bad_sig_raw[last] ^= 0x01;
+        let mut b2 = enabled_transport();
+        let b2_if = b2.register_interface(Box::new(MockInterface::new("tcp[bad-sig]", 2)));
+        b2.set_interface_name(b2_if, "tcp[bad-sig]".into());
+        b2.process_incoming(b2_if, &bad_sig_raw).unwrap();
+        assert_eq!(b2.tunnel_count(), 0);
+
+        // 3) Valid signature over malformed ext_payload (missing required keys) is dropped.
+        let rogue = Identity::generate(&mut OsRng);
+        let if_hash = [0x55u8; SYNTH_IFHASH_LEN];
+        let bogus_ext = [0x81u8, 0x01, 0xc3];
+        let mut signed = Vec::new();
+        signed.extend_from_slice(&rogue.public_key_bytes());
+        signed.extend_from_slice(&if_hash);
+        signed.extend_from_slice(&rand);
+        signed.extend_from_slice(&bogus_ext);
+        let sig = rogue.sign(&signed).unwrap();
+        let mut wire_payload = Vec::new();
+        wire_payload.extend_from_slice(&rogue.public_key_bytes());
+        wire_payload.extend_from_slice(&if_hash);
+        wire_payload.extend_from_slice(&rand);
+        wire_payload.extend_from_slice(&sig);
+        wire_payload.extend_from_slice(&bogus_ext);
+        let rogue_pkt = synthesize_packet_raw(&wire_payload);
+        b2.process_incoming(b2_if, &rogue_pkt).unwrap();
+        assert_eq!(b2.tunnel_count(), 0);
+    }
+
+    #[test]
+    fn rns_161_reverse_tunnel_synthesize_rules() {
+        use crate::tunnel::TunnelExtInfo;
+
+        let cli_ext = TunnelExtInfo {
+            impl_name: "RNS".into(),
+            impl_version: "1.6.1".into(),
+            transport_enabled: true,
+            dst_cost: 23.5,
+            pr_cost: 15.8,
+        };
+        let srv_ext = TunnelExtInfo {
+            impl_name: "clevnode".into(),
+            impl_version: "0.1.3-dev".into(),
+            transport_enabled: true,
+            dst_cost: 0.0,
+            pr_cost: 0.0,
+        };
+
+        let mut client = Transport::new(
+            TransportConfig {
+                enable_transport: true,
+                tunnel_ext_info: Some(cli_ext),
+                ..TransportConfig::default()
+            },
+            MockClock::new(TEST_TIME_MS),
+            MemoryStorage::with_defaults(),
+            Identity::generate(&mut OsRng),
+        );
+        let c_if = client.register_interface(Box::new(MockInterface::new("tcp[c->s]", 1)));
+        client.register_tunnel_interface(c_if, crate::crypto::full_hash(b"cli"));
+        let mut r = [0u8; SYNTH_RANDHASH_LEN];
+        OsRng.fill_bytes(&mut r);
+        client.send_tunnel_synthesize(c_if, &r).unwrap().unwrap();
+        let cli_raw = take_send_packet(&mut client, c_if);
+
+        // 1) Configured server with registered tunnel_interface emits ReverseTunnelSynthesize
+        //    and does not populate own_tunnel_ids when sending reverse.
+        let mut srv = Transport::new(
+            TransportConfig {
+                enable_transport: true,
+                tunnel_ext_info: Some(srv_ext.clone()),
+                ..TransportConfig::default()
+            },
+            MockClock::new(TEST_TIME_MS),
+            MemoryStorage::with_defaults(),
+            Identity::generate(&mut OsRng),
+        );
+        let s_if = srv.register_interface(Box::new(MockInterface::new("tcp_server/peer", 2)));
+        srv.register_tunnel_interface(s_if, crate::crypto::full_hash(b"tcp_server/peer"));
+        srv.process_incoming(s_if, &cli_raw).unwrap();
+        let events: Vec<_> = srv.drain_events().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TransportEvent::ReverseTunnelSynthesize { interface_index } if *interface_index == s_if
+        )));
+
+        OsRng.fill_bytes(&mut r);
+        srv.send_tunnel_synthesize_reverse(s_if, &r).unwrap().unwrap();
+        assert!(srv.own_tunnel_ids().is_empty(), "reverse must not set own_tunnel_ids");
+        let rev_raw = take_send_packet(&mut srv, s_if);
+        let rev_pkt = Packet::unpack(&rev_raw).unwrap();
+        let rev_parsed = SynthesizePayload::parse(rev_pkt.data.as_slice()).unwrap();
+        assert_eq!(TunnelExtInfo::decode(rev_parsed.ext_payload), Some(srv_ext));
+
+        // 2) Client already emitted forward synthesis on c_if -> no ping-pong event.
+        client.process_incoming(c_if, &rev_raw).unwrap();
+        let cli_events: Vec<_> = client.drain_events().collect();
+        assert!(!cli_events.iter().any(|e| matches!(
+            e,
+            TransportEvent::ReverseTunnelSynthesize { .. }
+        )));
+
+        // 3) Silent server (tunnel_ext_info = None) stays silent on inbound synthesis.
+        let mut silent_srv = enabled_transport();
+        let ss_if = silent_srv.register_interface(Box::new(MockInterface::new("tcp_server/silent", 2)));
+        silent_srv.register_tunnel_interface(ss_if, crate::crypto::full_hash(b"silent"));
+        silent_srv.process_incoming(ss_if, &cli_raw).unwrap();
+        assert!(!silent_srv.drain_events().any(|e| matches!(
+            e,
+            TransportEvent::ReverseTunnelSynthesize { .. }
+        )));
     }
 }
 

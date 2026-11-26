@@ -259,6 +259,18 @@ fn build_discovered_interfaces(discovery_storage: Option<&std::path::Path>) -> V
             if let Some(v) = &r.config_entry {
                 entries.push((pickle_str_key("config_entry"), pickle_str(v)));
             }
+            if let Some(v) = &r.impl_name {
+                entries.push((pickle_str_key("impl_name"), pickle_str(v)));
+            }
+            if let Some(v) = &r.impl_version {
+                entries.push((pickle_str_key("version"), pickle_str(v)));
+            }
+            if let Some(v) = r.dst_cost {
+                entries.push((pickle_str_key("dst_cost"), pickle_float(v)));
+            }
+            if let Some(v) = r.pr_cost {
+                entries.push((pickle_str_key("pr_cost"), pickle_float(v)));
+            }
             pickle_dict(entries)
         })
         .collect();

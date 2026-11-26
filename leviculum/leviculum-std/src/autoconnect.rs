@@ -328,6 +328,7 @@ mod tests {
             ifac_netname: None,
             ifac_netkey: None,
             discovery_hash: [seed; STAMP_SIZE],
+            ..Default::default()
         };
         DiscoveredInterfaceRecord::from_discovered(&di, 1, 1000.0, 1000.0, 1000.0, 0)
     }
@@ -353,6 +354,7 @@ mod tests {
             ifac_netname: None,
             ifac_netkey: None,
             discovery_hash: [seed; STAMP_SIZE],
+            ..Default::default()
         };
         DiscoveredInterfaceRecord::from_discovered(&di, 1, 1000.0, 1000.0, 1000.0, 0)
     }

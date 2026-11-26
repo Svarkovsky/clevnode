@@ -215,6 +215,7 @@ fn seed_discovered_record(
         ifac_netname: ifac_netname.map(str::to_string),
         ifac_netkey: ifac_netkey.map(str::to_string),
         discovery_hash: [seed; 32],
+        ..Default::default()
     };
     let now = now_unix();
     let rec = DiscoveredInterfaceRecord::from_discovered(&di, 1, now, now, now, 0);

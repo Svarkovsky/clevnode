@@ -155,6 +155,19 @@ impl NodeCoreBuilder {
         self
     }
 
+    /// Set the minimum RNS 1.6+ announce destination stamp cost (Q8.8 fixed point).
+    pub fn destination_cost_fp(mut self, cost_fp: u16) -> Self {
+        self.transport_config.destination_cost_fp = cost_fp;
+        self
+    }
+
+    /// Set optional RNS 1.6+ extended metadata emitted on outbound
+    /// `rnstransport.tunnel.synthesize` packets.
+    pub fn tunnel_ext_info(mut self, info: Option<crate::tunnel::TunnelExtInfo>) -> Self {
+        self.transport_config.tunnel_ext_info = info;
+        self
+    }
+
     /// Enable probe responder (rnstransport.probe destination with PROVE_ALL).
     ///
     /// When enabled, the node creates a probe destination from its transport

@@ -51,6 +51,7 @@ pub struct MemoryStorage {
 
     // Path table
     path_table: BTreeMap<[u8; TRUNCATED_HASHBYTES], PathEntry>,
+    cached_earliest_path_expiry: Option<u64>,
     path_states: BTreeMap<[u8; TRUNCATED_HASHBYTES], PathState>,
 
     // Reverse table
@@ -120,6 +121,7 @@ impl MemoryStorage {
             packet_cache: BTreeSet::new(),
             packet_cache_prev: BTreeSet::new(),
             path_table: BTreeMap::new(),
+            cached_earliest_path_expiry: None,
             path_states: BTreeMap::new(),
             reverse_table: BTreeMap::new(),
             link_table: BTreeMap::new(),
@@ -181,6 +183,7 @@ impl MemoryStorage {
         self.packet_cache.clear();
         self.packet_cache_prev.clear();
         self.path_table.clear();
+        self.cached_earliest_path_expiry = None;
         self.path_states.clear();
         self.reverse_table.clear();
         self.link_table.clear();
@@ -527,11 +530,30 @@ impl Storage for MemoryStorage {
     }
 
     fn set_path(&mut self, dest_hash: [u8; TRUNCATED_HASHBYTES], entry: PathEntry) {
-        self.path_table.insert(dest_hash, entry);
+        let new_exp = entry.expires_ms;
+        let prev = self.path_table.insert(dest_hash, entry);
+        match self.cached_earliest_path_expiry {
+            None => self.cached_earliest_path_expiry = Some(new_exp),
+            Some(cur_min) => {
+                if new_exp <= cur_min {
+                    self.cached_earliest_path_expiry = Some(new_exp);
+                } else if prev.is_some_and(|p| p.expires_ms == cur_min) {
+                    self.cached_earliest_path_expiry =
+                        self.path_table.values().map(|e| e.expires_ms).min();
+                }
+            }
+        }
     }
 
     fn remove_path(&mut self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> Option<PathEntry> {
-        self.path_table.remove(dest_hash)
+        let removed = self.path_table.remove(dest_hash);
+        if let (Some(entry), Some(cur_min)) = (&removed, self.cached_earliest_path_expiry) {
+            if entry.expires_ms == cur_min {
+                self.cached_earliest_path_expiry =
+                    self.path_table.values().map(|e| e.expires_ms).min();
+            }
+        }
+        removed
     }
 
     fn path_count(&self) -> usize {
@@ -539,20 +561,30 @@ impl Storage for MemoryStorage {
     }
 
     fn expire_paths(&mut self, now_ms: u64) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
+        match self.cached_earliest_path_expiry {
+            Some(min_exp) if min_exp < now_ms => {}
+            _ => return Vec::new(),
+        }
         let mut expired = Vec::new();
+        let mut next_min: Option<u64> = None;
         self.path_table.retain(|hash, entry| {
             if entry.expires_ms < now_ms {
                 expired.push(*hash);
                 false
             } else {
+                next_min = Some(match next_min {
+                    Some(m) => m.min(entry.expires_ms),
+                    None => entry.expires_ms,
+                });
                 true
             }
         });
+        self.cached_earliest_path_expiry = next_min;
         expired
     }
 
     fn earliest_path_expiry(&self) -> Option<u64> {
-        self.path_table.values().map(|e| e.expires_ms).min()
+        self.cached_earliest_path_expiry
     }
 
     fn path_entries(&self) -> Vec<([u8; TRUNCATED_HASHBYTES], PathEntry)> {
@@ -640,6 +672,13 @@ impl Storage for MemoryStorage {
 
     fn announce_keys(&self) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         self.announce_table.keys().copied().collect()
+    }
+
+    fn earliest_announce_retransmit(&self) -> Option<u64> {
+        self.announce_table
+            .values()
+            .filter_map(|e| e.retransmit_at_ms)
+            .min()
     }
 
     // Announce Cache
@@ -872,14 +911,20 @@ impl Storage for MemoryStorage {
 
     fn remove_paths_for_interface(&mut self, iface_index: usize) -> Vec<[u8; TRUNCATED_HASHBYTES]> {
         let mut removed = Vec::new();
+        let mut next_min: Option<u64> = None;
         self.path_table.retain(|hash, entry| {
             if entry.interface_index == iface_index {
                 removed.push(*hash);
                 false
             } else {
+                next_min = Some(match next_min {
+                    Some(m) => m.min(entry.expires_ms),
+                    None => entry.expires_ms,
+                });
                 true
             }
         });
+        self.cached_earliest_path_expiry = next_min;
         removed
     }
 
@@ -1011,6 +1056,10 @@ impl Storage for MemoryStorage {
         self.discovery_path_requests.keys().copied().collect()
     }
 
+    fn has_discovery_path_requests(&self) -> bool {
+        !self.discovery_path_requests.is_empty()
+    }
+
     // Sender-Side Ratchet Keys
     fn store_dest_ratchet_keys(
         &mut self,
@@ -1123,6 +1172,54 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0], h1);
         assert_eq!(s.path_count(), 1);
+    }
+
+    #[test]
+    fn test_cached_earliest_path_expiry_consistency() {
+        let mk = |expires_ms: u64, interface_index: usize| PathEntry {
+            hops: 1,
+            expires_ms,
+            interface_index,
+            random_blobs: Vec::new(),
+            next_hop: None,
+            via_peer: None,
+        };
+        let mut s = MemoryStorage::with_defaults();
+        assert_eq!(s.earliest_path_expiry(), None);
+        assert!(s.expire_paths(1000).is_empty());
+
+        let h1 = [0x01; TRUNCATED_HASHBYTES];
+        let h2 = [0x02; TRUNCATED_HASHBYTES];
+        let h3 = [0x03; TRUNCATED_HASHBYTES];
+        s.set_path(h1, mk(3000, 1));
+        s.set_path(h2, mk(1000, 2));
+        s.set_path(h3, mk(2000, 1));
+        assert_eq!(s.earliest_path_expiry(), Some(1000));
+
+        // Boundary: exact equality does not expire.
+        assert!(s.expire_paths(1000).is_empty());
+        assert_eq!(s.earliest_path_expiry(), Some(1000));
+
+        // Overwrite current min with larger expiry recomputes min -> 2000.
+        s.set_path(h2, mk(4000, 2));
+        assert_eq!(s.earliest_path_expiry(), Some(2000));
+
+        // Removing non-min preserves min -> 2000.
+        s.remove_path(&h1);
+        assert_eq!(s.earliest_path_expiry(), Some(2000));
+
+        // Removing all paths on interface 1 drops h3 -> min becomes 4000.
+        let removed_if = s.remove_paths_for_interface(1);
+        assert_eq!(removed_if, vec![h3]);
+        assert_eq!(s.earliest_path_expiry(), Some(4000));
+
+        // Removing remaining min leaves None; clear_all resets to None too.
+        s.remove_path(&h2);
+        assert_eq!(s.earliest_path_expiry(), None);
+        s.set_path(h1, mk(500, 0));
+        assert_eq!(s.earliest_path_expiry(), Some(500));
+        s.clear_all();
+        assert_eq!(s.earliest_path_expiry(), None);
     }
 
     #[test]

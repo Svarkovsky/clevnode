@@ -896,6 +896,33 @@ impl ReticulumNodeBuilder {
                 })
                 .collect();
 
+        let destination_cost_fp = config
+            .reticulum
+            .destination_cost
+            .map(leviculum_core::stamps::cost_to_fp)
+            .unwrap_or(leviculum_core::stamps::DEFAULT_DESTINATION_COST_FP);
+
+        let tunnel_ext_info = config
+            .reticulum
+            .transport_impl
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|impl_name| leviculum_core::tunnel::TunnelExtInfo {
+                impl_name: impl_name.to_string(),
+                impl_version: config
+                    .reticulum
+                    .transport_vers
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .to_string(),
+                transport_enabled: enable_transport,
+                dst_cost: 0.0,
+                pr_cost: 0.0,
+            });
+
         let core_builder = core_builder
             .enable_transport(enable_transport)
             .link_keepalive(link_keepalive_secs)
@@ -903,7 +930,9 @@ impl ReticulumNodeBuilder {
             .remote_management(
                 config.reticulum.remote_management_enabled,
                 remote_management_allowed,
-            );
+            )
+            .destination_cost_fp(destination_cost_fp)
+            .tunnel_ext_info(tunnel_ext_info);
 
         // Build NodeCore (consumes storage, persistent data already loaded)
         let node_core = core_builder.build(rand_core::OsRng, clock, storage);
@@ -1568,6 +1597,46 @@ mod tests {
             inner.probe_dest_hash().is_none(),
             "probe_dest_hash should be None when respond_to_probes is disabled"
         );
+    }
+
+    #[test]
+    fn test_rns_161_builder_wires_transport_impl_and_destination_cost() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let default_node = ReticulumNodeBuilder::new()
+            .storage_path(td.path().to_path_buf())
+            .build_sync()
+            .expect("default build_sync failed");
+        {
+            let inner = default_node.inner.lock().unwrap();
+            let tc = inner.transport_config();
+            assert!(tc.tunnel_ext_info.is_none());
+            assert_eq!(
+                tc.destination_cost_fp,
+                leviculum_core::stamps::DEFAULT_DESTINATION_COST_FP
+            );
+        }
+
+        let td2 = tempfile::tempdir().expect("tempdir2");
+        let mut config = Config::default();
+        config.reticulum.transport_impl = Some("leviculum".to_string());
+        config.reticulum.destination_cost = Some(19.5);
+        let node = ReticulumNodeBuilder::new()
+            .config(config)
+            .storage_path(td2.path().to_path_buf())
+            .build_sync()
+            .expect("configured build_sync failed");
+        let inner = node.inner.lock().unwrap();
+        let tc = inner.transport_config();
+        assert_eq!(
+            tc.destination_cost_fp,
+            leviculum_core::stamps::cost_to_fp(19.5)
+        );
+        let ext = tc.tunnel_ext_info.as_ref().expect("tunnel_ext_info set");
+        assert_eq!(ext.impl_name, "leviculum");
+        assert_eq!(ext.impl_version, env!("CARGO_PKG_VERSION"));
+        assert!(ext.transport_enabled);
+        assert_eq!(ext.dst_cost, 0.0);
+        assert_eq!(ext.pr_cost, 0.0);
     }
 
     // Reuse the dirs module from config.rs for home dir lookup in tests
