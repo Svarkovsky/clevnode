@@ -57,6 +57,7 @@ mod remote_mgmt_dummy;
 mod sender;
 mod stream;
 
+use builder::hex_short;
 use completions::CompletionRegistry;
 #[cfg(feature = "rpc")]
 use remote_mgmt::RemoteMgmtResponder;
@@ -815,6 +816,9 @@ struct DiscoveryAnnounceWiring {
     job_interval: Duration,
     /// One job per discoverable interface, most-overdue picked each tick.
     jobs: Vec<DiscoveryAnnounceJob>,
+    /// Wait for the discovery destination's RNS 1.6+ announce stamp before
+    /// emitting if destination stamping is enabled.
+    require_destination_stamp: bool,
 }
 
 /// Event received from any interface
@@ -982,6 +986,30 @@ fn validate_auto_interface_ports(interfaces: &[InterfaceConfig]) -> Result<(), E
 /// `ReticulumNode` provides an async API for interacting with the Reticulum
 /// network. It manages the internal event loop and provides methods for sending
 /// data, establishing links, and handling incoming messages.
+/// Runtime destination-stamp policy resolved from `[stamps]` / `[reticulum]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StampRuntimeConfig {
+    pub stamp_destinations: bool,
+    pub destination_cost_fp: u16,
+    pub destination_value_fp: u16,
+    pub pr_cost_fp: u16,
+    pub lr_cost_fp: u16,
+    pub enforce_stamps: bool,
+}
+
+impl Default for StampRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            stamp_destinations: true,
+            destination_cost_fp: leviculum_core::stamps::DEFAULT_DESTINATION_COST_FP,
+            destination_value_fp: leviculum_core::stamps::DEFAULT_DESTINATION_VALUE_FP,
+            pr_cost_fp: leviculum_core::stamps::DEFAULT_PR_COST_FP,
+            lr_cost_fp: leviculum_core::stamps::DEFAULT_LR_COST_FP,
+            enforce_stamps: false,
+        }
+    }
+}
+
 pub struct ReticulumNode {
     /// Handle to the core node
     inner: Arc<Mutex<StdNodeCore>>,
@@ -1115,10 +1143,26 @@ pub struct ReticulumNode {
     /// never taken while the node lock is held (upstream #199: no new
     /// lock-taking wait paths).
     completions: Arc<CompletionRegistry>,
+    /// RNS 1.6+ destination stamp policy (generation + persistence).
+    stamp_config: StampRuntimeConfig,
+    /// Cancellation flag shared with background destination-stamp workers so
+    /// node shutdown/drop aborts in-flight mining within milliseconds.
+    stamp_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Pending announces queued while a destination's first `.dstamp` is being
+    /// mined in the background (mirrors Python `Transport.enqueue_stamped_announce`).
+    pending_stamped_announces:
+        Arc<Mutex<std::collections::HashMap<DestinationHash, Option<Vec<u8>>>>>,
+    /// Destinations currently being mined by a background stamp worker.
+    mining_stamps: Arc<Mutex<std::collections::HashSet<DestinationHash>>>,
+    /// Shared sender mirroring the active `action_dispatch_tx` so background
+    /// stamp workers can emit deferred announces once mining finishes.
+    stamp_dispatch_tx: Arc<Mutex<mpsc::Sender<TickOutput>>>,
 }
 
 impl Drop for ReticulumNode {
     fn drop(&mut self) {
+        self.stamp_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         // Codeberg #77: give work queued right before drop (e.g. a responder
         // `close_link`) a bounded chance to flush before the runtime is torn
         // down. Signal the event loop to shut down — it drains
@@ -1188,6 +1232,7 @@ impl ReticulumNode {
         };
         // Create dummy channel; real one is created in start()
         let (action_dispatch_tx, _) = mpsc::channel(1);
+        let stamp_dispatch_tx = Arc::new(Mutex::new(action_dispatch_tx.clone()));
 
         Self {
             inner: Arc::new(Mutex::new(core)),
@@ -1224,6 +1269,11 @@ impl ReticulumNode {
             discovery_job_interval_secs: crate::config::DEFAULT_DISCOVERY_JOB_INTERVAL_SECS,
             core_processor: Mutex::new(None),
             completions: CompletionRegistry::new(),
+            stamp_config: StampRuntimeConfig::default(),
+            stamp_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_stamped_announces: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            mining_stamps: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            stamp_dispatch_tx,
         }
     }
 
@@ -1231,6 +1281,11 @@ impl ReticulumNode {
     /// types that persist per-interface state under `<storage>/i2p/`.
     pub(crate) fn set_storage_path(&mut self, path: PathBuf) {
         self.storage_path = Some(path);
+    }
+
+    /// Set the RNS 1.6+ destination stamp policy (called by the builder).
+    pub(crate) fn set_stamp_config(&mut self, config: StampRuntimeConfig) {
+        self.stamp_config = config;
     }
 
     /// Install the in-driver core processor (called by the builder, Codeberg
@@ -1306,7 +1361,14 @@ impl ReticulumNode {
         // (encrypted network) or the node identity (plaintext). Snapshot the
         // node's transport identity hash + transport-enabled flag for the
         // descriptors while the lock is held.
-        let (dest_hash, transport_id, transport_enabled, ext_info) = {
+        let (
+            dest_hash,
+            transport_id,
+            transport_enabled,
+            ext_info,
+            disc_needs_mining,
+            disc_material,
+        ) = {
             let mut core = self.inner.lock_recover();
             let transport_enabled = core.transport_config().enable_transport;
             let ext_info = core.transport_config().tunnel_ext_info.clone();
@@ -1315,7 +1377,7 @@ impl ReticulumNode {
                 Some(id) => (**id).clone(),
                 None => core.identity().clone(),
             };
-            let dest = match Destination::new(
+            let mut dest = match Destination::new(
                 Some(dest_identity),
                 leviculum_core::Direction::In,
                 leviculum_core::DestinationType::Single,
@@ -1328,10 +1390,45 @@ impl ReticulumNode {
                     return None;
                 }
             };
+            dest.set_link_cost_fp(self.stamp_config.lr_cost_fp);
             let dest_hash = *dest.hash();
+            let disc_material = dest.stamp_material();
+            let storage_root = self.discovery_storage_root();
+            let mut disc_needs_mining = false;
+            if let Some(ref mat) = disc_material {
+                if let Some((stamp, val_fp)) = crate::file_stamp_store::load_destination_stamp(
+                    &storage_root,
+                    dest_hash.as_bytes(),
+                    mat,
+                    self.stamp_config.destination_cost_fp,
+                ) {
+                    dest.set_stamp(stamp);
+                    tracing::info!(
+                        dest = %hex_short(dest_hash.as_bytes()),
+                        value = leviculum_core::stamps::fp_to_cost(
+                            val_fp.min(u16::MAX as u32) as u16
+                        ),
+                        "Loaded persisted destination stamp for discovery announcer"
+                    );
+                } else if self.stamp_config.stamp_destinations {
+                    disc_needs_mining = true;
+                }
+            }
             core.register_destination(dest);
-            (dest_hash, transport_id, transport_enabled, ext_info)
+            (
+                dest_hash,
+                transport_id,
+                transport_enabled,
+                ext_info,
+                disc_needs_mining,
+                disc_material,
+            )
         };
+        if disc_needs_mining {
+            if let Some(mat) = disc_material {
+                self.spawn_destination_stamp_worker(dest_hash, mat);
+            }
+        }
 
         let mut rng = rand_core::OsRng;
         let mut jobs = Vec::new();
@@ -1402,6 +1499,7 @@ impl ReticulumNode {
             dest_hash,
             job_interval: Duration::from_secs(self.discovery_job_interval_secs.max(1)),
             jobs,
+            require_destination_stamp: self.stamp_config.stamp_destinations,
         })
     }
 
@@ -1430,11 +1528,16 @@ impl ReticulumNode {
         // the genuine parallelism a multi-worker pool introduced between the
         // event loop and the public API, is the kind of thing that surfaces
         // latent ordering races in a cohabiting host.
+        let node_stack_size = if cfg!(debug_assertions) {
+            1024 * 1024
+        } else {
+            128 * 1024
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .thread_name("reticulum-node")
-            .thread_stack_size(128 * 1024)
+            .thread_stack_size(node_stack_size)
             .build()
             .map_err(|e| Error::Config(format!("failed to build node runtime: {e}")))?;
         let enter_guard = runtime.enter();
@@ -1648,6 +1751,7 @@ impl ReticulumNode {
         // every iteration, so the queue only backs up if the event loop is
         // blocked (which also stalls all other I/O).
         let (action_dispatch_tx, action_dispatch_rx) = mpsc::channel(ACTION_DISPATCH_CAPACITY);
+        *self.stamp_dispatch_tx.lock_recover() = action_dispatch_tx.clone();
         self.action_dispatch_tx = action_dispatch_tx;
 
         // Clone handles for the runner. The event loop owns a single
@@ -2006,6 +2110,8 @@ impl ReticulumNode {
 
     /// Stop the node
     pub async fn stop(&mut self) -> Result<(), Error> {
+        self.stamp_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -2067,10 +2173,214 @@ impl ReticulumNode {
             .unwrap_or(false)
     }
 
-    /// Register a destination for incoming links
-    pub fn register_destination(&self, destination: Destination) {
+    /// Register a destination for incoming links.
+    ///
+    /// Automatically loads a persisted RNS 1.6+ destination stamp from
+    /// `<storage>/stamps/<dest_hash>.dstamp` when present and valid. If
+    /// `[stamps] stamp_destinations` is enabled and no valid `.dstamp` is on
+    /// disk yet, spawns a cancellable background worker that mines the stamp,
+    /// persists it atomically, installs it on the registered destination, and
+    /// emits any announce that was deferred while mining was in progress.
+    pub fn register_destination(&self, mut destination: Destination) {
+        let dest_hash = *destination.hash();
+        let material = if destination.direction() == leviculum_core::Direction::In
+            && destination.dest_type() == leviculum_core::DestinationType::Single
+        {
+            destination.set_link_cost_fp(self.stamp_config.lr_cost_fp);
+            destination.stamp_material()
+        } else {
+            None
+        };
+
+        let mut needs_mining = false;
+        if let Some(ref mat) = material {
+            // Keep caller-installed stamp if it already satisfies min_cost_fp.
+            let already_valid = destination
+                .stamp_value_fp()
+                .is_some_and(|v| v >= self.stamp_config.destination_cost_fp as u32);
+            if !already_valid {
+                let storage_root = self.discovery_storage_root();
+                if let Some((stamp, val_fp)) = crate::file_stamp_store::load_destination_stamp(
+                    &storage_root,
+                    dest_hash.as_bytes(),
+                    mat,
+                    self.stamp_config.destination_cost_fp,
+                ) {
+                    destination.set_stamp(stamp);
+                    tracing::info!(
+                        dest = %hex_short(dest_hash.as_bytes()),
+                        value = leviculum_core::stamps::fp_to_cost(val_fp.min(u16::MAX as u32) as u16),
+                        "Loaded persisted destination stamp"
+                    );
+                } else if self.stamp_config.stamp_destinations {
+                    needs_mining = true;
+                }
+            }
+        }
+
+        {
+            let mut inner = self.inner.lock_recover();
+            inner.register_destination(destination);
+        }
+
+        if needs_mining {
+            if let Some(mat) = material {
+                self.spawn_destination_stamp_worker(dest_hash, mat);
+            }
+        }
+    }
+
+    /// Synchronously ensure a registered destination has a valid RNS 1.6+
+    /// destination stamp meeting `destination_cost_fp`, generating and
+    /// persisting `<storage>/stamps/<dest_hash>.dstamp` if needed.
+    ///
+    /// Returns the realised Q8.8 stamp value.
+    pub fn ensure_destination_stamp_sync(
+        &self,
+        dest_hash: &DestinationHash,
+    ) -> Result<u32, Error> {
+        let material = {
+            let inner = self.inner.lock_recover();
+            if let Some(val) = inner.destination_stamp_value_fp(dest_hash) {
+                if val >= self.stamp_config.destination_cost_fp as u32 {
+                    return Ok(val);
+                }
+            }
+            inner
+                .destination(dest_hash)
+                .and_then(|d| d.stamp_material())
+                .ok_or_else(|| Error::Config("destination not registered or has no identity".into()))?
+        };
+
+        let storage_root = self.discovery_storage_root();
+        let (stamp, val_fp) = if let Some(loaded) =
+            crate::file_stamp_store::load_destination_stamp(
+                &storage_root,
+                dest_hash.as_bytes(),
+                &material,
+                self.stamp_config.destination_cost_fp,
+            ) {
+            loaded
+        } else {
+            crate::file_stamp_store::generate_stamp_parallel(
+                &material,
+                self.stamp_config.destination_value_fp,
+                0,
+                &self.stamp_cancel,
+            )
+            .ok_or_else(|| Error::Config("destination stamp generation cancelled".into()))
+            .map(|(s, v)| {
+                if let Err(e) = crate::file_stamp_store::store_destination_stamp(
+                    &storage_root,
+                    dest_hash.as_bytes(),
+                    &s,
+                    v,
+                ) {
+                    tracing::warn!(
+                        dest = %hex_short(dest_hash.as_bytes()),
+                        error = %e,
+                        "Failed to persist destination stamp"
+                    );
+                }
+                (s, v)
+            })?
+        };
+
         let mut inner = self.inner.lock_recover();
-        inner.register_destination(destination);
+        inner.set_destination_stamp(dest_hash, stamp);
+        Ok(val_fp)
+    }
+
+    /// Spawn a low-overhead background worker thread that mines a destination's
+    /// first RNS 1.6+ announce stamp, saves it atomically to `.dstamp`, installs
+    /// it in `NodeCore`, and flushes any announce deferred while mining ran.
+    fn spawn_destination_stamp_worker(
+        &self,
+        dest_hash: DestinationHash,
+        material: [u8; leviculum_core::stamps::DESTINATION_STAMP_MATERIAL_LEN],
+    ) {
+        {
+            let mut mining = self.mining_stamps.lock_recover();
+            if !mining.insert(dest_hash) {
+                return; // already mining this destination
+            }
+        }
+
+        let inner = Arc::clone(&self.inner);
+        let cancel = Arc::clone(&self.stamp_cancel);
+        let pending = Arc::clone(&self.pending_stamped_announces);
+        let mining = Arc::clone(&self.mining_stamps);
+        let dispatch_tx = Arc::clone(&self.stamp_dispatch_tx);
+        let storage_root = self.discovery_storage_root();
+        let target_value_fp = self.stamp_config.destination_value_fp;
+
+        let spawn_res = std::thread::Builder::new()
+            .name("lev-dstamp".into())
+            .spawn(move || {
+                tracing::info!(
+                    dest = %hex_short(dest_hash.as_bytes()),
+                    target = leviculum_core::stamps::fp_to_cost(target_value_fp),
+                    "Generating RNS 1.6+ destination stamp in background"
+                );
+
+                let generated = crate::file_stamp_store::generate_stamp_parallel(
+                    &material,
+                    target_value_fp,
+                    0,
+                    &cancel,
+                );
+
+                if let Some((stamp, val_fp)) = generated {
+                    if let Err(e) = crate::file_stamp_store::store_destination_stamp(
+                        &storage_root,
+                        dest_hash.as_bytes(),
+                        &stamp,
+                        val_fp,
+                    ) {
+                        tracing::warn!(
+                            dest = %hex_short(dest_hash.as_bytes()),
+                            error = %e,
+                            "Failed to persist generated destination stamp"
+                        );
+                    } else {
+                        tracing::info!(
+                            dest = %hex_short(dest_hash.as_bytes()),
+                            value = leviculum_core::stamps::fp_to_cost(
+                                val_fp.min(u16::MAX as u32) as u16
+                            ),
+                            "Generated and persisted destination stamp"
+                        );
+                    }
+
+                    let pending_app_data = pending.lock_recover().remove(&dest_hash);
+                    let deferred_output = {
+                        let mut core = inner.lock_recover();
+                        core.set_destination_stamp(&dest_hash, stamp);
+                        match pending_app_data {
+                            Some(app_data) => core
+                                .announce_destination(&dest_hash, app_data.as_deref())
+                                .ok(),
+                            None => None,
+                        }
+                    };
+
+                    if let Some(output) = deferred_output {
+                        let tx = dispatch_tx.lock_recover().clone();
+                        let _ = tx.blocking_send(output);
+                    }
+                }
+
+                mining.lock_recover().remove(&dest_hash);
+            });
+
+        if let Err(e) = spawn_res {
+            tracing::warn!(
+                dest = %hex_short(dest_hash.as_bytes()),
+                error = %e,
+                "Failed to spawn background destination stamp worker"
+            );
+            self.mining_stamps.lock_recover().remove(&dest_hash);
+        }
     }
 
     /// Retire a destination. Inverse of
@@ -2921,6 +3231,38 @@ impl ReticulumNode {
         dest_hash: &leviculum_core::DestinationHash,
         app_data: Option<&[u8]>,
     ) -> Result<(), Error> {
+        // RNS 1.6+: if destination stamping is active and the destination's
+        // first `.dstamp` is still being mined in the background, queue this
+        // announce to fire immediately once the stamp is ready (mirrors Python
+        // `Transport.enqueue_stamped_announce`) rather than blocking callers or
+        // emitting an unstamped announce that RNS 1.6.2 peers will drop.
+        let (needs_defer, material_if_defer) = if self.stamp_config.stamp_destinations {
+            let inner = self.inner.lock_recover();
+            let has_valid_stamp = inner
+                .destination_stamp_value_fp(dest_hash)
+                .is_some_and(|v| v >= self.stamp_config.destination_cost_fp as u32);
+            if has_valid_stamp {
+                (false, None)
+            } else {
+                let mat = inner
+                    .destination(dest_hash)
+                    .and_then(|d| d.stamp_material());
+                (mat.is_some(), mat)
+            }
+        } else {
+            (false, None)
+        };
+
+        if needs_defer {
+            self.pending_stamped_announces
+                .lock_recover()
+                .insert(*dest_hash, app_data.map(|d| d.to_vec()));
+            if let Some(mat) = material_if_defer {
+                self.spawn_destination_stamp_worker(*dest_hash, mat);
+            }
+            return Ok(());
+        }
+
         let output = self
             .inner
             .lock_recover()
@@ -4507,40 +4849,51 @@ async fn run_event_loop(
                         });
 
                     if let Some(job) = selected {
-                        job.last_announce = Some(now);
-                        let app_data = job.app_data.clone();
-                        let label = job.label.clone();
-                        let output = {
-                            let mut core = inner.lock_recover();
-                            core.announce_destination(&wiring.dest_hash, Some(&app_data))
+                        let stamp_ready = !wiring.require_destination_stamp || {
+                            let core = inner.lock_recover();
+                            core.destination_stamp_value_fp(&wiring.dest_hash).is_some()
                         };
-                        match output {
-                            Ok(output) => {
-                                tracing::debug!(
-                                    "discovery: self-advertised interface \"{}\" ({}B)",
-                                    label,
-                                    app_data.len(),
-                                );
-                                let processor_delay = dispatch_output(
-                                    output,
-                                    &mut registry,
-                                    event_sink.as_mut(),
-                                    &inner,
-                                    &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs,
-                                    remote_mgmt.as_ref(),
-                                    discovery_storage.as_deref(),
-                                    discovery_network_identity.as_deref(),
-                                    &mut discovery_heard_ifac,
-                                    &completions,
-                                    core_processor.as_mut(),
-                                );
-                                tighten_next_poll(&mut next_poll, processor_delay);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "discovery: self-advertise announce for \"{}\" failed: {e:?}",
-                                    label,
-                                );
+                        if !stamp_ready {
+                            tracing::debug!(
+                                "discovery: deferring self-advertise announce for \"{}\" until destination stamp is ready",
+                                job.label,
+                            );
+                        } else {
+                            job.last_announce = Some(now);
+                            let app_data = job.app_data.clone();
+                            let label = job.label.clone();
+                            let output = {
+                                let mut core = inner.lock_recover();
+                                core.announce_destination(&wiring.dest_hash, Some(&app_data))
+                            };
+                            match output {
+                                Ok(output) => {
+                                    tracing::debug!(
+                                        "discovery: self-advertised interface \"{}\" ({}B)",
+                                        label,
+                                        app_data.len(),
+                                    );
+                                    let processor_delay = dispatch_output(
+                                        output,
+                                        &mut registry,
+                                        event_sink.as_mut(),
+                                        &inner,
+                                        &mut retry_queues, &mut retry_queue_warned, &mut retry_queue_max_depth, &ifac_configs,
+                                        remote_mgmt.as_ref(),
+                                        discovery_storage.as_deref(),
+                                        discovery_network_identity.as_deref(),
+                                        &mut discovery_heard_ifac,
+                                        &completions,
+                                        core_processor.as_mut(),
+                                    );
+                                    tighten_next_poll(&mut next_poll, processor_delay);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "discovery: self-advertise announce for \"{}\" failed: {e:?}",
+                                        label,
+                                    );
+                                }
                             }
                         }
                     }

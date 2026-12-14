@@ -322,6 +322,17 @@ pub struct Destination {
     /// destination is reachable by direct link (the link path carries an
     /// opaque hash) but MUST NOT be announced — see [`Destination::announce`].
     explicit_hash: bool,
+
+    /// Optional RNS 1.6+ 14-byte destination announce stamp (`expand_rounds = 0`).
+    /// When present, [`Destination::announce`] appends the 18-byte `0xC1`
+    /// `ext_payload` (`[0xC1, 0x00, stamp(14), lr_cost_le(2)]`) before signing.
+    stamp: Option<[u8; crate::stamps::DST_STAMP_LEN]>,
+    /// Cached Q8.8 realised stamp value for [`Self::stamp`].
+    stamp_value_fp: Option<u32>,
+    /// Link-request stamp cost advertised in outgoing stamped announces and
+    /// enforced on incoming link requests when `lr_stamps_enforced` is set.
+    /// Defaults to [`crate::stamps::DEFAULT_LR_COST_FP`] (`12.5`).
+    link_cost_fp: u16,
 }
 
 impl Destination {
@@ -403,6 +414,9 @@ impl Destination {
             group_key: None,
             default_app_data: None,
             explicit_hash: false,
+            stamp: None,
+            stamp_value_fp: None,
+            link_cost_fp: crate::stamps::DEFAULT_LR_COST_FP,
         })
     }
 
@@ -516,6 +530,92 @@ impl Destination {
     ///   - `ProofStrategy::All` - Automatically prove every packet
     pub fn set_proof_strategy(&mut self, strategy: ProofStrategy) {
         self.proof_strategy = strategy;
+    }
+
+    // RNS 1.6+ destination stamp & link-request cost management
+
+    /// Return the 90-byte destination stamp material
+    /// (`dest_hash || public_key || name_hash`), matching Python
+    /// `Destination.stamp_material()`. Returns `None` for PLAIN destinations
+    /// without an identity.
+    pub fn stamp_material(&self) -> Option<[u8; crate::stamps::DESTINATION_STAMP_MATERIAL_LEN]> {
+        let pk = self.identity.as_ref()?.public_key_bytes();
+        Some(crate::stamps::destination_stamp_material(
+            self.hash.as_bytes(),
+            &pk,
+            &self.name_hash,
+        ))
+    }
+
+    /// Return the currently installed 14-byte destination announce stamp, if any.
+    pub fn stamp(&self) -> Option<&[u8; crate::stamps::DST_STAMP_LEN]> {
+        self.stamp.as_ref()
+    }
+
+    /// Return the cached Q8.8 fixed-point value of the installed destination stamp.
+    pub fn stamp_value_fp(&self) -> Option<u32> {
+        self.stamp_value_fp
+    }
+
+    /// Install a 14-byte destination stamp (e.g. loaded from `.dstamp` storage)
+    /// and compute its Q8.8 realised value against this destination's material.
+    /// Returns `None` if this destination has no identity.
+    pub fn set_stamp(&mut self, stamp: [u8; crate::stamps::DST_STAMP_LEN]) -> Option<u32> {
+        let material = self.stamp_material()?;
+        let val = crate::stamps::stamp_value_fp(&material, &stamp);
+        self.stamp = Some(stamp);
+        self.stamp_value_fp = Some(val);
+        Some(val)
+    }
+
+    /// Clear any installed destination stamp.
+    pub fn clear_stamp(&mut self) {
+        self.stamp = None;
+        self.stamp_value_fp = None;
+    }
+
+    /// Generate and install a 14-byte destination stamp meeting `target_cost_fp`
+    /// (`expand_rounds = 0`). Returns `(stamp, realised_value_fp)`, or `None`
+    /// if this destination has no identity.
+    pub fn generate_stamp(
+        &mut self,
+        target_cost_fp: u16,
+        rng: &mut impl CryptoRngCore,
+    ) -> Option<([u8; crate::stamps::DST_STAMP_LEN], u32)> {
+        let material = self.stamp_material()?;
+        let (stamp, val) = crate::stamps::generate_stamp_fp(&material, target_cost_fp, rng);
+        self.stamp = Some(stamp);
+        self.stamp_value_fp = Some(val);
+        Some((stamp, val))
+    }
+
+    /// Ensure this destination holds a stamp meeting `min_cost_fp`. If none is
+    /// installed or its value is below `min_cost_fp`, generates one targeting
+    /// `target_cost_fp`.
+    pub fn ensure_stamp(
+        &mut self,
+        min_cost_fp: u16,
+        target_cost_fp: u16,
+        rng: &mut impl CryptoRngCore,
+    ) -> Option<([u8; crate::stamps::DST_STAMP_LEN], u32)> {
+        if let (Some(stamp), Some(val)) = (self.stamp, self.stamp_value_fp) {
+            if val >= min_cost_fp as u32 {
+                return Some((stamp, val));
+            }
+        }
+        self.generate_stamp(target_cost_fp, rng)
+    }
+
+    /// Link-request stamp cost (Q8.8) advertised in stamped announces and
+    /// checked on incoming link requests when `lr_stamps_enforced` is enabled.
+    pub fn link_cost_fp(&self) -> u16 {
+        self.link_cost_fp
+    }
+
+    /// Set the link-request stamp cost (Q8.8), clamped to
+    /// [`crate::stamps::LINK_COST_CAP_FP`].
+    pub fn set_link_cost_fp(&mut self, cost_fp: u16) {
+        self.link_cost_fp = cost_fp.min(crate::stamps::LINK_COST_CAP_FP);
     }
 
     // GROUP symmetric key management
@@ -1104,18 +1204,43 @@ impl Destination {
         // counts the caller needs. Packing would otherwise fail with a
         // buffer-relative `PacketError::TooShort` — named from the buffer's
         // point of view, the exact opposite of the caller's problem.
+        let ext_payload = self
+            .stamp
+            .as_ref()
+            .map(|s| crate::stamps::build_announce_ext_payload(s, self.link_cost_fp));
+        let ext_len = if ext_payload.is_some() {
+            crate::stamps::EXT_PAYLOAD_LEN
+        } else {
+            0
+        };
         let app_data_len = app_data.map_or(0, <[u8]>::len);
-        let budget = crate::announce::announce_app_data_budget(has_ratchet);
+        let budget = crate::announce::announce_app_data_budget(has_ratchet).saturating_sub(ext_len);
         if app_data_len > budget {
             return Err(AnnounceError::PacketTooLarge {
                 packed: crate::constants::HEADER_MINSIZE
                     + crate::announce::announce_payload_fixed_len(has_ratchet)
-                    + app_data_len,
+                    + app_data_len
+                    + ext_len,
                 mtu: crate::constants::MTU,
                 app_data: app_data_len,
                 budget,
             });
         }
+
+        // Append the 18-byte RNS 1.6+ ext_payload after app_data BEFORE signing
+        // (matching Python Destination.py: `app_data = (app_data or b"") + ext_payload`).
+        let wire_app_data_owned;
+        let wire_app_data = if let Some(ext) = ext_payload {
+            let mut buf = Vec::with_capacity(app_data_len + ext.len());
+            if let Some(d) = app_data {
+                buf.extend_from_slice(d);
+            }
+            buf.extend_from_slice(&ext);
+            wire_app_data_owned = buf;
+            Some(wire_app_data_owned.as_slice())
+        } else {
+            app_data
+        };
 
         // Get identity (safe because we checked above)
         let identity = self.identity.as_ref().unwrap();
@@ -1126,7 +1251,7 @@ impl Destination {
             self.hash.as_bytes(),
             &self.name_hash,
             ratchet.as_ref(),
-            app_data,
+            wire_app_data,
             rng,
             emission_secs,
         )?;

@@ -3,6 +3,7 @@
 
 [reticulum]
 enable_transport = yes
+# static_transport_identity = yes   # RNS 1.6.2+: keep persistent transport_identity even if enable_transport = no
 share_instance = yes
 shared_instance_port = 37428
 flush_interval = 900
@@ -10,12 +11,30 @@ flush_interval = 900
 [logging]
 loglevel = 1
 
+# RNS 1.6.2 / RMAP v5.0 PoW stamps (outbound stamping is enabled by default;
+# destination stamps are cached atomically under <storage>/stamps/<hash>.dstamp).
+# [stamps]
+# destination_cost = 23.5
+# destination_value = 25.0
+# pr_cost = 15.8
+# pr_value = 15.8
+# lr_cost = 12.5
+# enforce_stamps = no
+# lr_stamps_enforced = no
+# stamp_destinations = yes
+# stamp_prs = yes
+# stamp_lrs = yes
+# always_stamp_lrs = yes
+
 [interfaces]
   [[Local Wi-Fi Server]]
     type = TCPServerInterface
     enabled = yes
     listen_ip = 0.0.0.0
     listen_port = 4242
+    # discoverable = yes
+    # reachable_on = example.com
+    # discovery_lxmf_address = <32-hex-operator-lxmf-address>
 
   [[WDGWars Node]]
     type = TCPClientInterface

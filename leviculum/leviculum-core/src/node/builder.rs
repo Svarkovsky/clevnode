@@ -161,6 +161,55 @@ impl NodeCoreBuilder {
         self
     }
 
+    /// Set the minimum RNS 1.6+ path-request stamp cost (Q8.8 fixed point).
+    pub fn pr_cost_fp(mut self, cost_fp: u16) -> Self {
+        self.transport_config.pr_cost_fp = cost_fp;
+        self
+    }
+
+    /// Set the target RNS 1.6+ path-request stamp value (Q8.8 fixed point).
+    pub fn pr_value_fp(mut self, value_fp: u16) -> Self {
+        self.transport_config.pr_value_fp = value_fp;
+        self
+    }
+
+    /// Set the default RNS 1.6+ link-request keystamp cost (Q8.8 fixed point).
+    pub fn lr_cost_fp(mut self, cost_fp: u16) -> Self {
+        self.transport_config.lr_cost_fp = cost_fp;
+        self
+    }
+
+    /// Enable or disable 64-byte stamped path request emission.
+    pub fn stamp_prs(mut self, enabled: bool) -> Self {
+        self.transport_config.stamp_prs = enabled;
+        self
+    }
+
+    /// Enable or disable ephemeral X25519 keystamping on outbound link requests.
+    pub fn stamp_lrs(mut self, enabled: bool) -> Self {
+        self.transport_config.stamp_lrs = enabled;
+        self
+    }
+
+    /// Stamp outbound link requests at `lr_cost_fp` even when no `lr_cost` was
+    /// learned from an announce.
+    pub fn always_stamp_lrs(mut self, enabled: bool) -> Self {
+        self.transport_config.always_stamp_lrs = enabled;
+        self
+    }
+
+    /// Enable or disable RX enforcement of destination and path-request stamps.
+    pub fn stamps_enforced(mut self, enabled: bool) -> Self {
+        self.transport_config.stamps_enforced = enabled;
+        self
+    }
+
+    /// Enable or disable RX enforcement of link-request keystamps.
+    pub fn lr_stamps_enforced(mut self, enabled: bool) -> Self {
+        self.transport_config.lr_stamps_enforced = enabled;
+        self
+    }
+
     /// Set optional RNS 1.6+ extended metadata emitted on outbound
     /// `rnstransport.tunnel.synthesize` packets.
     pub fn tunnel_ext_info(mut self, info: Option<crate::tunnel::TunnelExtInfo>) -> Self {

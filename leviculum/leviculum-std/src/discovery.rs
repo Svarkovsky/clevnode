@@ -62,6 +62,11 @@ pub(crate) fn descriptor_from_config(cfg: &InterfaceConfig) -> Option<InterfaceD
     if !cfg.discoverable {
         return None;
     }
+    let op_addr = cfg
+        .discovery_lxmf_address
+        .as_deref()
+        .and_then(parse_hex_hash16);
+
     let mut desc = InterfaceDescriptor {
         interface_type: cfg
             .discovery_interface_type
@@ -71,6 +76,7 @@ pub(crate) fn descriptor_from_config(cfg: &InterfaceConfig) -> Option<InterfaceD
         latitude: cfg.latitude,
         longitude: cfg.longitude,
         height: cfg.height,
+        op_addr,
         ..Default::default()
     };
     match cfg.interface_type.as_str() {
@@ -90,6 +96,23 @@ pub(crate) fn descriptor_from_config(cfg: &InterfaceConfig) -> Option<InterfaceD
         }
     }
     Some(desc)
+}
+
+/// Parse a 32-character hex hash (optionally wrapped in `<...>`) into `[u8; 16]`.
+fn parse_hex_hash16(raw: &str) -> Option<[u8; 16]> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    if trimmed.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Current wall-clock as Unix-epoch seconds (matches Python `time.time()`).

@@ -417,6 +417,8 @@ pub struct Link {
     resource_bytes_delivered: u64,
     /// Whether compression is enabled for this link
     compression_enabled: bool,
+    /// Link-request keystamp cost (Q8.8) used for initial keygen and retries.
+    lr_stamp_cost_fp: u16,
     /// Negotiated link MTU from signaling bytes (default: base protocol MTU).
     /// Set during link establishment from the peer's signaling bytes.
     /// Removed when link is closed.
@@ -488,20 +490,52 @@ fn draw_establishment_jitter(rng: &mut impl CryptoRngCore) -> u16 {
 }
 
 impl Link {
-    /// Create a new outgoing link (initiator side)
+    /// Create a new outgoing link (initiator side) without a link-request keystamp.
     ///
     /// # Arguments
     /// * `destination_hash` - The destination to connect to
     /// * `rng` - Random number generator for key generation
     pub fn new_outgoing(destination_hash: DestinationHash, rng: &mut impl CryptoRngCore) -> Self {
-        let ephemeral_private = x25519_dalek::StaticSecret::random_from_rng(&mut *rng);
-        let ephemeral_public = x25519_dalek::PublicKey::from(&ephemeral_private);
+        Self::new_outgoing_with_stamp(destination_hash, 0, rng)
+    }
 
-        // Generate Ed25519 key from random bytes
+    /// Create a new outgoing link (initiator side), optionally mining an RNS 1.6+
+    /// ephemeral X25519 keystamp whose
+    /// `SHA256(destination_hash || verifying_key || ephemeral_public) <= target(lr_cost_fp)`.
+    ///
+    /// When `lr_cost_fp == 0`, generates a single ephemeral X25519 keypair with
+    /// no proof-of-work overhead. Values above [`crate::stamps::LINK_COST_CAP_FP`]
+    /// are clamped.
+    pub fn new_outgoing_with_stamp(
+        destination_hash: DestinationHash,
+        lr_cost_fp: u16,
+        rng: &mut impl CryptoRngCore,
+    ) -> Self {
+        // Generate Ed25519 key FIRST so its verifying key enters the keystamp
+        // material (`dest_hash || peer_sig_pub`), matching Python `Link.py`.
         let mut ed25519_seed = [0u8; 32];
         rng.fill_bytes(&mut ed25519_seed);
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&ed25519_seed);
         let verifying_key = signing_key.verifying_key();
+
+        let clamped_cost = lr_cost_fp.min(crate::stamps::LINK_COST_CAP_FP);
+        let (ephemeral_private, ephemeral_public) = if clamped_cost == 0 {
+            let prv = x25519_dalek::StaticSecret::random_from_rng(&mut *rng);
+            let pub_k = x25519_dalek::PublicKey::from(&prv);
+            (prv, pub_k)
+        } else {
+            let material = crate::stamps::link_request_stamp_material(
+                destination_hash.as_bytes(),
+                verifying_key.as_bytes(),
+            );
+            loop {
+                let prv = x25519_dalek::StaticSecret::random_from_rng(&mut *rng);
+                let pub_k = x25519_dalek::PublicKey::from(&prv);
+                if crate::stamps::stamp_valid_fp(&material, pub_k.as_bytes(), clamped_cost) {
+                    break (prv, pub_k);
+                }
+            }
+        };
 
         // Temporary link ID (will be set properly after receiving proof)
         let id = LinkId::new([0u8; TRUNCATED_HASHBYTES]);
@@ -538,6 +572,7 @@ impl Link {
             iface_pacing_rejections: 0,
             resource_bytes_delivered: 0,
             compression_enabled: false,
+            lr_stamp_cost_fp: clamped_cost,
             negotiated_mtu: MTU as u32,
             phase: LinkPhase::Established,
             channel: None,
@@ -671,6 +706,7 @@ impl Link {
             cached_proof: None,
             cached_resource_proofs: alloc::collections::BTreeMap::new(),
             establishment_jitter_permille,
+            lr_stamp_cost_fp: 0,
         })
     }
 
@@ -1921,15 +1957,32 @@ impl Link {
     /// sets the new link id. Only meaningful on a pending initiator link.
     pub fn regenerate_ephemeral_keys(&mut self, rng: &mut impl CryptoRngCore) {
         debug_assert!(self.initiator, "key regeneration is initiator-side only");
-        let ephemeral_private = x25519_dalek::StaticSecret::random_from_rng(&mut *rng);
-        self.ephemeral_public = x25519_dalek::PublicKey::from(&ephemeral_private);
-        self.ephemeral_private = Some(ephemeral_private);
-
         let mut ed25519_seed = [0u8; 32];
         rng.fill_bytes(&mut ed25519_seed);
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&ed25519_seed);
         self.verifying_key = signing_key.verifying_key();
         self.signing_key = Some(signing_key);
+
+        let (ephemeral_private, ephemeral_public) = if self.lr_stamp_cost_fp == 0 {
+            let prv = x25519_dalek::StaticSecret::random_from_rng(&mut *rng);
+            let pub_k = x25519_dalek::PublicKey::from(&prv);
+            (prv, pub_k)
+        } else {
+            let material = crate::stamps::link_request_stamp_material(
+                self.destination_hash.as_bytes(),
+                self.verifying_key.as_bytes(),
+            );
+            loop {
+                let prv = x25519_dalek::StaticSecret::random_from_rng(&mut *rng);
+                let pub_k = x25519_dalek::PublicKey::from(&prv);
+                if crate::stamps::stamp_valid_fp(&material, pub_k.as_bytes(), self.lr_stamp_cost_fp)
+                {
+                    break (prv, pub_k);
+                }
+            }
+        };
+        self.ephemeral_public = ephemeral_public;
+        self.ephemeral_private = Some(ephemeral_private);
     }
 
     pub fn build_link_request_packet_with_transport(

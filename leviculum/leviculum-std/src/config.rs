@@ -164,6 +164,52 @@ pub struct ReticulumConfig {
     /// (default `23.5`). Parsed from `[reticulum]` or `[stamps]`.
     #[serde(default)]
     pub destination_cost: Option<f64>,
+    /// Optional RNS 1.6.x target destination announce stamp value for outbound
+    /// mining (default `25.0`). Parsed from `[stamps] destination_value`.
+    #[serde(default)]
+    pub destination_value: Option<f64>,
+    /// Optional RNS 1.6.x minimum path-request stamp cost (default `15.8`).
+    #[serde(default)]
+    pub pr_cost: Option<f64>,
+    /// Optional RNS 1.6.x target path-request stamp value for outbound PRs
+    /// (default `15.8`).
+    #[serde(default)]
+    pub pr_value: Option<f64>,
+    /// Optional RNS 1.6.x link-request keystamp cost (default `12.5`).
+    #[serde(default)]
+    pub lr_cost: Option<f64>,
+    /// Generate/persist 14-byte destination announce stamps and attach the
+    /// 18-byte `0xC1` `ext_payload` on outbound announces (RNS 1.6.2 default: `true`).
+    #[serde(default = "default_true")]
+    pub stamp_destinations: bool,
+    /// Attach 16-byte `0xC1` proof-of-work stamps to outbound path requests
+    /// (RNS 1.6.2 default: `true`).
+    #[serde(default = "default_true")]
+    pub stamp_prs: bool,
+    /// Mine X25519 keystamps on outbound link requests when the destination
+    /// advertises an `lr_cost` (or always when `always_stamp_lrs` is set;
+    /// RNS 1.6.2 default: `true`).
+    #[serde(default = "default_true")]
+    pub stamp_lrs: bool,
+    /// Stamp outbound link requests at `lr_cost` even when no `lr_cost` was
+    /// learned from an announce (RNS 1.6.2 `ALWAYS_STAMP_LRS`, default: `true`).
+    #[serde(default = "default_true")]
+    pub always_stamp_lrs: bool,
+    /// Drop incoming announces and path requests failing stamp verification
+    /// (Python `[stamps] enforce_stamps`, default: `false` unless configured).
+    #[serde(default)]
+    pub enforce_stamps: bool,
+    /// Drop incoming link requests failing keystamp verification
+    /// (Python `[stamps] lr_stamps_enforced`, default: `false` unless configured).
+    #[serde(default)]
+    pub lr_stamps_enforced: bool,
+    /// RNS 1.6.2 `[reticulum] static_transport_identity`: keep a persistent
+    /// transport identity even when `enable_transport = no`. When both
+    /// `enable_transport` and `static_transport_identity` are `false`, the node
+    /// uses an ephemeral transport identity and disables `discoverable` on
+    /// interfaces (matching Python `Reticulum.py` / `Transport.py` 1.6.2).
+    #[serde(default)]
+    pub static_transport_identity: bool,
 }
 
 /// Default discovery announcer job interval (seconds), Python
@@ -236,6 +282,17 @@ impl Default for ReticulumConfig {
             transport_impl: None,
             transport_vers: None,
             destination_cost: None,
+            destination_value: None,
+            pr_cost: None,
+            pr_value: None,
+            lr_cost: None,
+            stamp_destinations: true,
+            stamp_prs: true,
+            stamp_lrs: true,
+            always_stamp_lrs: true,
+            enforce_stamps: false,
+            lr_stamps_enforced: false,
+            static_transport_identity: false,
         }
     }
 }
@@ -555,6 +612,10 @@ pub struct InterfaceConfig {
     /// so RNS peers recognize and auto-connect to `BackboneInterface` hubs.
     #[serde(default)]
     pub discovery_interface_type: Option<String>,
+    /// Operator LXMF address advertised in discovery announces (`0xF0` `OP_ADDR`,
+    /// Python `discovery_lxmf_address`, 32-char hex).
+    #[serde(default)]
+    pub discovery_lxmf_address: Option<String>,
 }
 
 /// A single vport subinterface of an `RNodeMultiInterface`, parsed from a
@@ -694,6 +755,7 @@ impl Default for InterfaceConfig {
             enable_central: None,
             enable_peripheral: None,
             discovery_interface_type: None,
+            discovery_lxmf_address: None,
         }
     }
 }

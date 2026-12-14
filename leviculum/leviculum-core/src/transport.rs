@@ -627,6 +627,26 @@ pub struct TransportConfig {
     /// Minimum RNS 1.6+ announce destination stamp cost (Q8.8 fixed point)
     /// required to strip trailing `0xC1` `ext_payload`.
     pub destination_cost_fp: u16,
+    /// Minimum RNS 1.6+ path-request stamp cost (Q8.8 fixed point).
+    pub pr_cost_fp: u16,
+    /// Target RNS 1.6+ path-request stamp value (Q8.8 fixed point) for emitted PRs.
+    pub pr_value_fp: u16,
+    /// Default RNS 1.6+ link-request keystamp cost (Q8.8 fixed point).
+    pub lr_cost_fp: u16,
+    /// Emit 64-byte stamped path requests (`[0xC1, 0x00, stamp(14)]` ext_payload).
+    pub stamp_prs: bool,
+    /// Mine ephemeral X25519 keystamps on outgoing link requests when the
+    /// destination advertised an `lr_cost` (or always when `always_stamp_lrs` is true).
+    pub stamp_lrs: bool,
+    /// Stamp outgoing link requests at `lr_cost_fp` even when no `lr_cost` was
+    /// learned from an announce (matches Python `Transport.ALWAYS_STAMP_LRS`).
+    pub always_stamp_lrs: bool,
+    /// Enforce destination announce and path-request stamp requirements on RX
+    /// (matches Python `Transport.STAMPS_ENFORCED`).
+    pub stamps_enforced: bool,
+    /// Enforce link-request keystamp requirements on RX
+    /// (matches Python `Transport.LR_STAMPS_ENFORCED`).
+    pub lr_stamps_enforced: bool,
     /// Optional RNS 1.6+ extended metadata emitted on outbound
     /// `rnstransport.tunnel.synthesize` packets (`None` = silent pre-1.6 mode).
     pub tunnel_ext_info: Option<crate::tunnel::TunnelExtInfo>,
@@ -646,6 +666,14 @@ impl Default for TransportConfig {
             // drop); the strict reference check is opt-in only (#38).
             lrproof_rewrite_on_asymmetry: true,
             destination_cost_fp: crate::stamps::DEFAULT_DESTINATION_COST_FP,
+            pr_cost_fp: crate::stamps::DEFAULT_PR_COST_FP,
+            pr_value_fp: crate::stamps::DEFAULT_PR_VALUE_FP,
+            lr_cost_fp: crate::stamps::DEFAULT_LR_COST_FP,
+            stamp_prs: false,
+            stamp_lrs: false,
+            always_stamp_lrs: false,
+            stamps_enforced: false,
+            lr_stamps_enforced: false,
             tunnel_ext_info: None,
         }
     }
@@ -2038,6 +2066,10 @@ pub struct Transport<C: Clock, S: Storage> {
     /// metadata / announce cache is cleaned promptly on the next poll.
     path_cleanup_dirty: bool,
 
+    /// Last announced RNS 1.6+ link-request keystamp cost (Q8.8) per remote
+    /// destination hash, learned from stamped announces (bounded to 4096 entries).
+    destination_lr_costs: BTreeMap<[u8; TRUNCATED_HASHBYTES], u16>,
+
     /// Interfaces for test use only (not used in production sans-I/O path)
     #[cfg(test)]
     interfaces: Vec<Option<Box<dyn crate::traits::Interface + Send>>>,
@@ -2109,6 +2141,7 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             last_discovery_retry_ms: 0,
             last_housekeeping_ms: 0,
             path_cleanup_dirty: false,
+            destination_lr_costs: BTreeMap::new(),
             #[cfg(test)]
             interfaces: Vec::new(),
         }
@@ -2219,6 +2252,12 @@ impl<C: Clock, S: Storage> Transport<C, S> {
     /// Get a path entry
     pub(crate) fn path(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> Option<&PathEntry> {
         self.storage.get_path(dest_hash)
+    }
+
+    /// Return the last announced RNS 1.6+ link-request keystamp cost (Q8.8)
+    /// learned for `dest_hash`, if any.
+    pub fn destination_lr_cost(&self, dest_hash: &[u8; TRUNCATED_HASHBYTES]) -> Option<u16> {
+        self.destination_lr_costs.get(dest_hash).copied()
     }
 
     /// Get the number of known paths
@@ -4710,6 +4749,35 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             return Ok(());
         }
 
+        // RNS 1.6+: optionally enforce destination stamp requirement on RX.
+        if self.config.stamps_enforced
+            && announce
+                .stamp_value_fp()
+                .map_or(true, |v| v < self.config.destination_cost_fp as u32)
+        {
+            crate::tracing::debug!(
+                dest = %HexShort(&dest_hash),
+                required_fp = self.config.destination_cost_fp,
+                actual_fp = ?announce.stamp_value_fp(),
+                "Dropped announce failing destination stamp requirement"
+            );
+            self.stats.record_drop(DropReason::InvalidAnnounce);
+            return Ok(());
+        }
+
+        // Remember announced link-request cost for outbound link stamping.
+        if let Some(lr_cost_fp) = announce.lr_cost_fp() {
+            const MAX_LR_COST_ENTRIES: usize = 4096;
+            if self.destination_lr_costs.len() >= MAX_LR_COST_ENTRIES
+                && !self.destination_lr_costs.contains_key(&dest_hash)
+            {
+                if let Some(first_key) = self.destination_lr_costs.keys().next().copied() {
+                    self.destination_lr_costs.remove(&first_key);
+                }
+            }
+            self.destination_lr_costs.insert(dest_hash, lr_cost_fp);
+        }
+
         // Codeberg #87: record the incoming-announce frequency for every
         // signature-valid announce (Python calls Interface.received_announce
         // unconditionally at Transport.py:1693, before any ingress decision),
@@ -6900,10 +6968,29 @@ impl<C: Clock, S: Storage> Transport<C, S> {
         self.storage.set_path_request_time(*dest_hash, now);
 
         // Build path request data:
+        // - RNS 1.6+ stamped PR (stamp_prs = true): ALWAYS 64 bytes:
+        //   dest_hash(16) + transport_id(16) + tag(16) + ext_payload(16)
+        //   (Python Transport.py: "From version 1.6.0, path requests ALWAYS carry transport ID")
+        // - Pre-1.6 / unstamped mode:
         //   Transport node:     dest_hash(16) + transport_id(16) + tag(16) = 48 bytes
         //   Non-transport node: dest_hash(16) + tag(16)                    = 32 bytes
-        // Python Transport.py:2541-2557
-        let data = if self.config.enable_transport {
+        let data = if self.config.stamp_prs {
+            let transport_id_bytes = *self.identity.hash();
+            let mut seed = [0u8; crate::stamps::DST_STAMP_LEN];
+            seed.copy_from_slice(&tag[..crate::stamps::DST_STAMP_LEN]);
+            let (pr_ext, _) = crate::stamps::build_pr_ext_payload_seeded(
+                dest_hash,
+                tag,
+                self.config.pr_value_fp,
+                seed,
+            );
+            let mut d = Vec::with_capacity(64);
+            d.extend_from_slice(dest_hash);
+            d.extend_from_slice(&transport_id_bytes);
+            d.extend_from_slice(tag);
+            d.extend_from_slice(&pr_ext);
+            d
+        } else if self.config.enable_transport {
             let transport_id_bytes = *self.identity.hash();
             let mut d = Vec::with_capacity(48);
             d.extend_from_slice(dest_hash);
@@ -8487,6 +8574,34 @@ impl<C: Clock, S: Storage> Transport<C, S> {
             };
             (&data[tag_start..], tid, None)
         };
+
+        // RNS 1.6+: when `stamps_enforced` is enabled, require a valid PR
+        // ext_payload stamp meeting `pr_cost_fp`. In lenient mode, preserve any
+        // syntactically valid `0xC1` ext_payload on relay without stripping it.
+        if self.config.stamps_enforced {
+            let valid = pr_ext_payload.is_some_and(|ext| {
+                if tag_slice.len() != TRUNCATED_HASHBYTES {
+                    return false;
+                }
+                let mut tag_arr = [0u8; TRUNCATED_HASHBYTES];
+                tag_arr.copy_from_slice(tag_slice);
+                crate::stamps::validate_pr_ext_payload(
+                    &requested_hash,
+                    &tag_arr,
+                    ext,
+                    self.config.pr_cost_fp,
+                )
+                .is_some()
+            });
+            if !valid {
+                crate::tracing::debug!(
+                    dest = %HexShort(&requested_hash),
+                    required_fp = self.config.pr_cost_fp,
+                    "Dropped path request failing stamp requirement"
+                );
+                return Ok(());
+            }
+        }
 
         let mut tag = [0u8; TRUNCATED_HASHBYTES];
         tag.copy_from_slice(tag_slice);

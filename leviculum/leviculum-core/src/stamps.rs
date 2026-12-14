@@ -4,6 +4,7 @@
 //! integer-only on the verification hot path, and explicit big-endian for
 //! cross-architecture parity (including 32-bit big-endian MIPS).
 
+use rand_core::CryptoRngCore;
 use sha2::{Digest, Sha256};
 
 /// Full stamp / SHA-256 digest length in bytes.
@@ -46,14 +47,35 @@ pub const STAMP_COST_CAP: u16 = 100;
 /// Global cap in fixed-point Q8.8 units (`100 * 256 = 25600`).
 pub const STAMP_COST_CAP_FP: u16 = STAMP_COST_CAP * (COST_FP as u16);
 
+/// Global cap on link-request keystamp cost (`RNS.Transport.LINK_COST_CAP`).
+pub const LINK_COST_CAP: u16 = 40;
+
+/// Global cap on link-request keystamp cost in Q8.8 units (`40 * 256 = 10240`).
+pub const LINK_COST_CAP_FP: u16 = LINK_COST_CAP * (COST_FP as u16);
+
 /// Default required announce destination stamp cost (`23.5` in Q8.8 = `6016`).
 pub const DEFAULT_DESTINATION_COST_FP: u16 = 23 * 256 + 128;
+
+/// Default target announce destination stamp value (`25.0` in Q8.8 = `6400`).
+pub const DEFAULT_DESTINATION_VALUE_FP: u16 = 25 * 256;
 
 /// Default required path-request stamp cost (`15.8` rounded in Q8.8 = `4045`).
 pub const DEFAULT_PR_COST_FP: u16 = 4045;
 
+/// Default target path-request stamp value (`15.8` rounded in Q8.8 = `4045`).
+pub const DEFAULT_PR_VALUE_FP: u16 = 4045;
+
 /// Default required link-request stamp cost (`12.5` in Q8.8 = `3200`).
 pub const DEFAULT_LR_COST_FP: u16 = 12 * 256 + 128;
+
+/// Length of destination stamp material: `dest_hash(16) + public_key(64) + name_hash(10)`.
+pub const DESTINATION_STAMP_MATERIAL_LEN: usize = 90;
+
+/// Length of path-request stamp material: `dest_hash(16) + tag(16)`.
+pub const PR_STAMP_MATERIAL_LEN: usize = 32;
+
+/// Length of link-request keystamp material: `dest_hash(16) + peer_sig_pub(32)`.
+pub const LINK_REQUEST_STAMP_MATERIAL_LEN: usize = 48;
 
 /// Authoritative fixed-point stamp target mantissa table from `RNS/Stamps.py`.
 ///
@@ -214,9 +236,13 @@ pub fn stamp_valid_fp(workblock: &[u8], stamp: &[u8], target_cost_fp: u16) -> bo
 /// all-zero digest yields `256 << 8` without overflowing `u16`).
 pub fn stamp_value_fp(workblock: &[u8], stamp: &[u8]) -> u32 {
     let digest = stamp_digest(workblock, stamp);
+    digest_value_fp(&digest)
+}
 
+/// Compute the Q8.8 fixed-point stamp value directly from a 32-byte SHA-256 digest.
+pub fn digest_value_fp(digest: &[u8; STAMP_SIZE]) -> u32 {
     let mut lz: u32 = 0;
-    for &byte in &digest {
+    for &byte in digest {
         if byte == 0 {
             lz += 8;
         } else {
@@ -261,6 +287,205 @@ pub fn stamp_value_fp(workblock: &[u8], stamp: &[u8]) -> u32 {
 
     let k = TAB.partition_point(|&entry| entry <= mn) as u32;
     ((lz + 1) << COST_FP_BITS) - k
+}
+
+/// Build the 90-byte destination stamp material (`dest_hash || public_key || name_hash`),
+/// matching Python `Destination.stamp_material()`.
+#[inline]
+pub fn destination_stamp_material(
+    dest_hash: &[u8; 16],
+    public_key: &[u8; 64],
+    name_hash: &[u8; 10],
+) -> [u8; DESTINATION_STAMP_MATERIAL_LEN] {
+    let mut material = [0u8; DESTINATION_STAMP_MATERIAL_LEN];
+    material[..16].copy_from_slice(dest_hash);
+    material[16..80].copy_from_slice(public_key);
+    material[80..90].copy_from_slice(name_hash);
+    material
+}
+
+/// Build the 32-byte path-request stamp material (`dest_hash || tag`),
+/// matching Python `Transport.request_path` / `Transport.path_request_handler`.
+#[inline]
+pub fn pr_stamp_material(dest_hash: &[u8; 16], tag: &[u8; 16]) -> [u8; PR_STAMP_MATERIAL_LEN] {
+    let mut material = [0u8; PR_STAMP_MATERIAL_LEN];
+    material[..16].copy_from_slice(dest_hash);
+    material[16..32].copy_from_slice(tag);
+    material
+}
+
+/// Build the 48-byte link-request keystamp material (`dest_hash || peer_sig_pub`),
+/// matching Python `Link.py`.
+#[inline]
+pub fn link_request_stamp_material(
+    dest_hash: &[u8; 16],
+    peer_sig_pub: &[u8; 32],
+) -> [u8; LINK_REQUEST_STAMP_MATERIAL_LEN] {
+    let mut material = [0u8; LINK_REQUEST_STAMP_MATERIAL_LEN];
+    material[..16].copy_from_slice(dest_hash);
+    material[16..48].copy_from_slice(peer_sig_pub);
+    material
+}
+
+/// Generate a 14-byte detached stamp (`expand_rounds = 0`) starting from `seed`
+/// whose `SHA256(material || stamp) <= target_from_fp(target_cost_fp)`.
+///
+/// Pre-hashes `material` once and clones the SHA-256 midstate per iteration,
+/// performing zero heap allocations and integer-only target comparisons.
+/// Returns `(stamp, realised_value_fp)`.
+pub fn generate_stamp_fp_seeded(
+    material: &[u8],
+    target_cost_fp: u16,
+    stamp: [u8; DST_STAMP_LEN],
+) -> ([u8; DST_STAMP_LEN], u32) {
+    generate_stamp_fp_cancellable(material, target_cost_fp, stamp, || false)
+        .expect("uncancellable stamp generation always terminates")
+}
+
+/// Cancellable variant of [`generate_stamp_fp_seeded`]. Checks `is_cancelled()`
+/// every 4,096 hashes and returns `None` if cancelled before finding a stamp.
+pub fn generate_stamp_fp_cancellable<F>(
+    material: &[u8],
+    target_cost_fp: u16,
+    mut stamp: [u8; DST_STAMP_LEN],
+    mut is_cancelled: F,
+) -> Option<([u8; DST_STAMP_LEN], u32)>
+where
+    F: FnMut() -> bool,
+{
+    let mut base = Sha256::new();
+    base.update(material);
+
+    let Some(target) = target_from_fp(target_cost_fp) else {
+        let mut h = base;
+        h.update(stamp);
+        let digest: [u8; STAMP_SIZE] = h.finalize().into();
+        return Some((stamp, digest_value_fp(&digest)));
+    };
+
+    // Counter occupies trailing 8 bytes of the 14-byte stamp (fixed prefix in
+    // bytes 0..6 gives 48 bits of random nonce, 64-bit counter gives 2^64 trials).
+    let mut counter = u64::from_le_bytes([
+        stamp[6], stamp[7], stamp[8], stamp[9], stamp[10], stamp[11], stamp[12], stamp[13],
+    ]);
+    let mut iters: u32 = 0;
+
+    loop {
+        if iters & 0x0FFF == 0 && is_cancelled() {
+            return None;
+        }
+        stamp[6..14].copy_from_slice(&counter.to_le_bytes());
+        let mut h = base.clone();
+        h.update(stamp);
+        let digest: [u8; STAMP_SIZE] = h.finalize().into();
+        if digest <= target {
+            return Some((stamp, digest_value_fp(&digest)));
+        }
+        counter = counter.wrapping_add(1);
+        iters = iters.wrapping_add(1);
+    }
+}
+
+/// Generate a random-seeded 14-byte detached stamp (`expand_rounds = 0`) meeting
+/// `target_cost_fp`. Returns `(stamp, realised_value_fp)`.
+pub fn generate_stamp_fp(
+    material: &[u8],
+    target_cost_fp: u16,
+    rng: &mut impl CryptoRngCore,
+) -> ([u8; DST_STAMP_LEN], u32) {
+    let mut seed = [0u8; DST_STAMP_LEN];
+    rng.fill_bytes(&mut seed);
+    generate_stamp_fp_seeded(material, target_cost_fp, seed)
+}
+
+/// Encode the 18-byte RNS 1.6+ announce `ext_payload`:
+/// `[0xC1, 0x00, stamp(14), lr_cost_frac(1), lr_cost_int(1)]`.
+///
+/// Matches Python `Destination.py`:
+/// `cost_bytes = cost_to_bytes(lr_cost); ext_payload = b"\xc1\x00" + stamp + bytes([cost_bytes[1], cost_bytes[0]])`.
+/// Byte 17 (`lr_cost_int`) is placed last as the `ext_anchor`.
+#[inline]
+pub fn build_announce_ext_payload(
+    stamp: &[u8; DST_STAMP_LEN],
+    lr_cost_fp: u16,
+) -> [u8; EXT_PAYLOAD_LEN] {
+    let clamped = lr_cost_fp.min(LINK_COST_CAP_FP);
+    let be = fp_to_be_bytes(clamped);
+    let mut out = [0u8; EXT_PAYLOAD_LEN];
+    out[0] = EXT_PAYLOAD_MARKER;
+    out[1] = 0x00;
+    out[2..2 + DST_STAMP_LEN].copy_from_slice(stamp);
+    out[16] = be[1]; // fractional byte (mantissa)
+    out[17] = be[0]; // integer byte (ext_anchor)
+    out
+}
+
+/// Generate a 16-byte RNS 1.6+ path-request `ext_payload` (`[0xC1, 0x00, stamp(14)]`)
+/// seeded from `seed`. Returns `(ext_payload, realised_value_fp)`.
+pub fn build_pr_ext_payload_seeded(
+    dest_hash: &[u8; 16],
+    tag: &[u8; 16],
+    target_cost_fp: u16,
+    seed: [u8; DST_STAMP_LEN],
+) -> ([u8; PR_EXT_PAYLOAD_LEN], u32) {
+    let material = pr_stamp_material(dest_hash, tag);
+    let (stamp, val_fp) = generate_stamp_fp_seeded(&material, target_cost_fp, seed);
+    let mut out = [0u8; PR_EXT_PAYLOAD_LEN];
+    out[0] = EXT_PAYLOAD_MARKER;
+    out[1] = 0x00;
+    out[2..PR_EXT_PAYLOAD_LEN].copy_from_slice(&stamp);
+    (out, val_fp)
+}
+
+/// Generate a random-seeded 16-byte RNS 1.6+ path-request `ext_payload`
+/// (`[0xC1, 0x00, stamp(14)]`). Returns `(ext_payload, realised_value_fp)`.
+pub fn build_pr_ext_payload(
+    dest_hash: &[u8; 16],
+    tag: &[u8; 16],
+    target_cost_fp: u16,
+    rng: &mut impl CryptoRngCore,
+) -> ([u8; PR_EXT_PAYLOAD_LEN], u32) {
+    let mut seed = [0u8; DST_STAMP_LEN];
+    rng.fill_bytes(&mut seed);
+    build_pr_ext_payload_seeded(dest_hash, tag, target_cost_fp, seed)
+}
+
+/// Validate a 16-byte RNS 1.6+ path-request `ext_payload` against `required_cost_fp`.
+///
+/// Returns `Some(realised_value_fp)` if the marker is `0xC1`, the length is 16,
+/// and the 14-byte stamp meets `required_cost_fp`.
+pub fn validate_pr_ext_payload(
+    dest_hash: &[u8; 16],
+    tag: &[u8; 16],
+    ext_payload: &[u8],
+    required_cost_fp: u16,
+) -> Option<u32> {
+    if ext_payload.len() != PR_EXT_PAYLOAD_LEN || ext_payload[0] != EXT_PAYLOAD_MARKER {
+        return None;
+    }
+    let stamp = &ext_payload[EXT_HEADER_LEN..PR_EXT_PAYLOAD_LEN];
+    let material = pr_stamp_material(dest_hash, tag);
+    if !stamp_valid_fp(&material, stamp, required_cost_fp) {
+        return None;
+    }
+    Some(stamp_value_fp(&material, stamp))
+}
+
+/// Validate an incoming link-request ephemeral X25519 public key against
+/// `required_cost_fp` (`SHA256(dest_hash || peer_sig_pub || peer_pub) <= target`).
+///
+/// Returns `Some(realised_value_fp)` when valid.
+pub fn validate_link_request_keystamp(
+    dest_hash: &[u8; 16],
+    peer_pub: &[u8; 32],
+    peer_sig_pub: &[u8; 32],
+    required_cost_fp: u16,
+) -> Option<u32> {
+    let material = link_request_stamp_material(dest_hash, peer_sig_pub);
+    if !stamp_valid_fp(&material, peer_pub, required_cost_fp) {
+        return None;
+    }
+    Some(stamp_value_fp(&material, peer_pub))
 }
 
 #[cfg(test)]
@@ -340,5 +565,224 @@ mod tests {
         assert!(stamp_valid_fp(material, &s2, DEFAULT_PR_COST_FP));
         assert_eq!(stamp_value_fp(material, &s2), 4794);
         assert!(!stamp_valid_fp(material, &s2, 4795));
+    }
+
+    #[test]
+    fn generate_and_validate_pr_and_announce_ext_payloads() {
+        let dest = [0x11u8; 16];
+        let tag = [0x22u8; 16];
+        let seed = [0x33u8; DST_STAMP_LEN];
+
+        let (pr_ext, val_fp) =
+            build_pr_ext_payload_seeded(&dest, &tag, DEFAULT_PR_COST_FP, seed);
+        assert_eq!(pr_ext[0], EXT_PAYLOAD_MARKER);
+        assert_eq!(pr_ext[1], 0x00);
+        assert!(val_fp >= DEFAULT_PR_COST_FP as u32);
+        assert_eq!(
+            validate_pr_ext_payload(&dest, &tag, &pr_ext, DEFAULT_PR_COST_FP),
+            Some(val_fp)
+        );
+        assert_eq!(
+            validate_pr_ext_payload(&[0x99u8; 16], &tag, &pr_ext, DEFAULT_PR_COST_FP),
+            None
+        );
+
+        let pk = [0x44u8; 64];
+        let nh = [0x55u8; 10];
+        let mat = destination_stamp_material(&dest, &pk, &nh);
+        let (dst_stamp, dst_val) = generate_stamp_fp_seeded(&mat, cost_to_fp(10.5), seed);
+        assert!(dst_val >= cost_to_fp(10.5) as u32);
+        let ann_ext = build_announce_ext_payload(&dst_stamp, DEFAULT_LR_COST_FP);
+        assert_eq!(ann_ext[0], EXT_PAYLOAD_MARKER);
+        assert_eq!(ann_ext[1], 0x00);
+        assert_eq!(&ann_ext[2..16], &dst_stamp);
+        // 12.5 = 0x0C80 -> ext[16]=0x80 (frac), ext[17]=0x0C (int)
+        assert_eq!(ann_ext[16], 0x80);
+        assert_eq!(ann_ext[17], 0x0C);
+        assert_eq!(
+            fp_from_be_bytes([ann_ext[17], ann_ext[16]]),
+            DEFAULT_LR_COST_FP
+        );
+    }
+
+    #[test]
+    fn destination_announce_with_stamp_roundtrips_with_and_without_app_data() {
+        use crate::{Destination, DestinationType, Direction, Identity, ReceivedAnnounce};
+        use rand_core::OsRng;
+
+        let id = Identity::generate(&mut OsRng);
+        let mut dest = Destination::new(
+            Some(id),
+            Direction::In,
+            DestinationType::Single,
+            "clevnode",
+            &["stamp", "test"],
+        )
+        .unwrap();
+        dest.set_link_cost_fp(cost_to_fp(13.25));
+        let (_stamp, val_fp) = dest.generate_stamp(cost_to_fp(10.0), &mut OsRng).unwrap();
+        assert!(val_fp >= cost_to_fp(10.0) as u32);
+
+        // Without app_data (None) first (before default_app_data is set)
+        let pkt_empty = dest
+            .announce(None, &mut OsRng, 1_700_000_000_000, 1_700_000_000)
+            .unwrap();
+        let parsed_empty =
+            ReceivedAnnounce::from_packet_with_stamp_cost(&pkt_empty, cost_to_fp(10.0)).unwrap();
+        assert_eq!(parsed_empty.app_data(), b"");
+        assert_eq!(parsed_empty.stamp_value_fp(), Some(val_fp));
+        assert_eq!(parsed_empty.lr_cost_fp(), Some(cost_to_fp(13.25)));
+
+        // With app_data
+        let pkt = dest
+            .announce(Some(b"router-mips"), &mut OsRng, 1_700_000_000_000, 1_700_000_001)
+            .unwrap();
+        let parsed =
+            ReceivedAnnounce::from_packet_with_stamp_cost(&pkt, cost_to_fp(10.0)).unwrap();
+        assert_eq!(parsed.app_data(), b"router-mips");
+        assert_eq!(parsed.stamp_value_fp(), Some(val_fp));
+        assert_eq!(parsed.lr_cost_fp(), Some(cost_to_fp(13.25)));
+    }
+
+    #[test]
+    fn link_outgoing_keystamp_and_retry_rekey_satisfy_lr_cost() {
+        use crate::link::Link;
+        use crate::packet::Packet;
+        use crate::DestinationHash;
+        use rand_core::OsRng;
+
+        let dest = DestinationHash::from([0xABu8; 16]);
+        let cost_fp = cost_to_fp(8.0);
+        let mut link = Link::new_outgoing_with_stamp(dest, cost_fp, &mut OsRng);
+        let raw1 = link.build_link_request_packet(None);
+        let pkt1 = Packet::unpack(&raw1).unwrap();
+        let d1 = pkt1.data.as_slice();
+        assert!(d1.len() >= 64);
+        let mut pub1 = [0u8; 32];
+        let mut sig1 = [0u8; 32];
+        pub1.copy_from_slice(&d1[0..32]);
+        sig1.copy_from_slice(&d1[32..64]);
+        let v1 = validate_link_request_keystamp(dest.as_bytes(), &pub1, &sig1, cost_fp);
+        assert!(v1.is_some(), "initial outgoing link request must pass keystamp");
+
+        // Retry rekey must ALSO produce a valid keystamp!
+        link.regenerate_ephemeral_keys(&mut OsRng);
+        let raw2 = link.build_link_request_packet(None);
+        let pkt2 = Packet::unpack(&raw2).unwrap();
+        let d2 = pkt2.data.as_slice();
+        let mut pub2 = [0u8; 32];
+        let mut sig2 = [0u8; 32];
+        pub2.copy_from_slice(&d2[0..32]);
+        sig2.copy_from_slice(&d2[32..64]);
+        assert_ne!(pub1, pub2);
+        let v2 = validate_link_request_keystamp(dest.as_bytes(), &pub2, &sig2, cost_fp);
+        assert!(v2.is_some(), "rekeyed link request must also pass keystamp");
+    }
+
+    #[test]
+    fn strict_enforcement_rejects_unstamped_pr_and_lr_and_accepts_stamped() {
+        use crate::node::NodeCoreBuilder;
+        use crate::packet::Packet;
+        use crate::test_utils::MockClock;
+        use crate::traits::NoStorage;
+        use crate::transport::{Action, InterfaceId};
+        use crate::{Destination, DestinationType, Direction, Identity};
+        use rand_core::OsRng;
+
+        // Responder with strict stamp enforcement on announces, PRs, and LRs
+        let mut responder = NodeCoreBuilder::new()
+            .enable_transport(true)
+            .stamps_enforced(true)
+            .lr_stamps_enforced(true)
+            .destination_cost_fp(cost_to_fp(8.0))
+            .pr_cost_fp(cost_to_fp(8.0))
+            .lr_cost_fp(cost_to_fp(8.0))
+            .build(OsRng, MockClock::new(1000), NoStorage);
+
+        let resp_id = Identity::generate(&mut OsRng);
+        let resp_sig_pub: [u8; 32] = resp_id.public_key_bytes()[32..64].try_into().unwrap();
+        let mut resp_dest = Destination::new(
+            Some(resp_id),
+            Direction::In,
+            DestinationType::Single,
+            "clevnode",
+            &["strict"],
+        )
+        .unwrap();
+        resp_dest.set_link_cost_fp(cost_to_fp(8.0));
+        resp_dest.generate_stamp(cost_to_fp(9.0), &mut OsRng).unwrap();
+        let resp_hash = *resp_dest.hash();
+        responder.register_destination(resp_dest);
+
+        // Unstamped initiator (stamp_prs = false, stamp_lrs = false)
+        let mut unstamped = NodeCoreBuilder::new()
+            .enable_transport(false)
+            .stamp_prs(false)
+            .stamp_lrs(false)
+            .always_stamp_lrs(false)
+            .build(OsRng, MockClock::new(1000), NoStorage);
+
+        // 1) Unstamped PR -> responder must drop it (no path response action)
+        let pr_out = unstamped.request_path(&resp_hash);
+        let pr_raw = pr_out
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Broadcast { data, .. } | Action::SendPacket { data, .. } => {
+                    Some(data.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let resp_pr_out = responder.handle_packet(InterfaceId(0), &pr_raw);
+        assert!(
+            resp_pr_out.actions.is_empty(),
+            "strict responder must drop unstamped PR"
+        );
+
+        // 2) Stamped PR -> responder must accept it (64-byte payload)
+        let mut stamped = NodeCoreBuilder::new()
+            .enable_transport(false)
+            .stamp_prs(true)
+            .pr_value_fp(cost_to_fp(8.0))
+            .stamp_lrs(true)
+            .always_stamp_lrs(true)
+            .lr_cost_fp(cost_to_fp(8.0))
+            .build(OsRng, MockClock::new(1000), NoStorage);
+
+        let spr_out = stamped.request_path(&resp_hash);
+        let spr_raw = spr_out
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Broadcast { data, .. } | Action::SendPacket { data, .. } => {
+                    Some(data.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let spr_pkt = Packet::unpack(&spr_raw).unwrap();
+        let spr_data = spr_pkt.data.as_slice();
+        assert_eq!(spr_data.len(), 64, "stamped PR must be 64 bytes");
+        assert_eq!(spr_data[48], EXT_PAYLOAD_MARKER);
+        assert_eq!(spr_data[49], 0x00);
+
+        // 3) Stamped Link Request -> responder must accept and emit establishment proof
+        let (_lid, _routed, lr_out) = stamped.connect(resp_hash, &resp_sig_pub);
+        let lr_raw = lr_out
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Broadcast { data, .. } | Action::SendPacket { data, .. } => {
+                    Some(data.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let resp_lr_out = responder.handle_packet(InterfaceId(0), &lr_raw);
+        assert!(
+            !resp_lr_out.actions.is_empty(),
+            "strict responder must accept keystamped LR and emit proof"
+        );
     }
 }

@@ -136,6 +136,8 @@ pub struct DiscoveredInterfaceRecord {
     pub dst_cost: Option<f64>,
     /// Announced path-request stamp cost, if present (RNS 1.6.x).
     pub pr_cost: Option<f64>,
+    /// Operator LXMF address (32-char lowercase hex, `"operator_lxmf_address"`).
+    pub op_addr: Option<String>,
     /// Stable per-endpoint hash, `full_hash(hex(transport_id) + name)`.
     pub discovery_hash: [u8; STAMP_SIZE],
     /// First-seen timestamp (preserved across re-announces).
@@ -191,6 +193,7 @@ impl DiscoveredInterfaceRecord {
             impl_version: di.impl_version.clone(),
             dst_cost: di.dst_cost,
             pr_cost: di.pr_cost,
+            op_addr: di.op_addr.as_ref().map(|a| hex_lower(a)),
             discovery_hash: di.discovery_hash,
             discovered,
             last_heard,
@@ -295,6 +298,9 @@ impl DiscoveredInterfaceRecord {
         if let Some(v) = self.pr_cost {
             kv!("pr_cost", msgpack::write_float64(&mut body, v));
         }
+        if let Some(v) = &self.op_addr {
+            kv!("operator_lxmf_address", msgpack::write_str(&mut body, v));
+        }
 
         kv!(
             "discovery_hash",
@@ -354,6 +360,7 @@ impl DiscoveredInterfaceRecord {
         let mut impl_version: Option<String> = None;
         let mut dst_cost: Option<f64> = None;
         let mut pr_cost: Option<f64> = None;
+        let mut op_addr: Option<String> = None;
         let mut discovery_hash: Option<[u8; STAMP_SIZE]> = None;
         let mut discovered: Option<f64> = None;
         let mut last_heard: Option<f64> = None;
@@ -399,6 +406,7 @@ impl DiscoveredInterfaceRecord {
                 "version" => impl_version = super::read_str_or_nil(data, &mut pos)?,
                 "dst_cost" => dst_cost = super::read_cost_or_nil(data, &mut pos)?,
                 "pr_cost" => pr_cost = super::read_cost_or_nil(data, &mut pos)?,
+                "operator_lxmf_address" => op_addr = super::read_str_or_nil(data, &mut pos)?,
                 "discovery_hash" => discovery_hash = Some(read_bin_array(data, &mut pos)?),
                 "discovered" => discovered = Some(msgpack::read_float64(data, &mut pos)?),
                 "last_heard" => last_heard = Some(msgpack::read_float64(data, &mut pos)?),
@@ -437,6 +445,7 @@ impl DiscoveredInterfaceRecord {
             impl_version,
             dst_cost,
             pr_cost,
+            op_addr,
             discovery_hash: discovery_hash?,
             discovered: discovered.unwrap_or(received),
             last_heard: last_heard.unwrap_or(received),

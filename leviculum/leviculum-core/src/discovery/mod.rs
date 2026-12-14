@@ -39,7 +39,7 @@ pub use registry::{
 };
 pub use stamp::{
     generate_stamp, stamp_valid, stamp_value, stamp_workblock, StampError, DEFAULT_STAMP_VALUE,
-    MIN_REQUIRED_STAMP_VALUE, STAMP_SIZE, WORKBLOCK_EXPAND_ROUNDS,
+    MIN_REQUIRED_STAMP_VALUE, STAMP_SIZE, WORKBLOCK_EXPAND_ROUNDS, WORKBLOCK_EXPAND_ROUNDS_FAST,
 };
 
 use alloc::format;
@@ -152,6 +152,8 @@ pub struct InterfaceDescriptor {
     pub dst_cost: Option<f64>,
     /// Optional announced path-request stamp cost (`0xFA`, RNS 1.6.x `PR_COST`).
     pub pr_cost: Option<f64>,
+    /// Optional operator LXMF address (`0xF0`, RNS 1.5.0+ `OP_ADDR` / `discovery_lxmf_address`).
+    pub op_addr: Option<[u8; TRUNCATED_HASHBYTES]>,
 }
 
 /// A validated discovery announce, surfaced to higher layers.
@@ -207,6 +209,8 @@ pub struct DiscoveredInterface {
     pub dst_cost: Option<f64>,
     /// Announced path-request stamp cost (`0xFA`), if present (RNS 1.6.x).
     pub pr_cost: Option<f64>,
+    /// Operator LXMF address (`0xF0`, RNS 1.5.0+ `OP_ADDR`), if present.
+    pub op_addr: Option<[u8; TRUNCATED_HASHBYTES]>,
     /// Stable per-endpoint hash: `full_hash(hex(transport_id) + name)`.
     pub discovery_hash: [u8; STAMP_SIZE],
 }
@@ -341,6 +345,13 @@ fn encode_info(
         count += 1;
     }
 
+    // Operator LXMF address (RNS 1.5.0+ `OP_ADDR = 0xF0`, 16-byte raw hash).
+    if let Some(op_addr) = &desc.op_addr {
+        msgpack::write_uint(&mut body, KEY_OP_ADDR);
+        msgpack::write_bin(&mut body, op_addr);
+        count += 1;
+    }
+
     let mut out = Vec::with_capacity(1 + body.len());
     write_map_header(&mut out, count);
     out.extend_from_slice(&body);
@@ -423,11 +434,16 @@ fn build_announce_app_data_inner(
 ) -> Option<Vec<u8>> {
     let packed = encode_info(desc, transport_id, transport_enabled)?;
     let infohash = full_hash(&packed);
-    // `DEFAULT_STAMP_VALUE` is a local constant well under the hash width, so
-    // the guard cannot fire here; propagate rather than unwrap so it stays that
-    // way if the cost ever becomes configurable.
-    let (stamp, _value) =
-        stamp::generate_stamp(&infohash, DEFAULT_STAMP_VALUE, WORKBLOCK_EXPAND_ROUNDS, rng).ok()?;
+    // RNS 1.6.1+ `Discovery.py`: mint with `WORKBLOCK_EXPAND_ROUNDS = 0`
+    // (non-expanded `infohash`), which both RNS 1.6.1/1.6.2 and Leviculum
+    // validate first before falling back to legacy 20-round HKDF.
+    let (stamp, _value) = stamp::generate_stamp(
+        &infohash,
+        DEFAULT_STAMP_VALUE,
+        WORKBLOCK_EXPAND_ROUNDS_FAST,
+        rng,
+    )
+    .ok()?;
 
     let mut tail = Vec::with_capacity(packed.len() + STAMP_SIZE);
     tail.extend_from_slice(&packed);
@@ -615,6 +631,7 @@ fn parse_announce_app_data_inner(
     let mut impl_version: Option<String> = None;
     let mut dst_cost: Option<f64> = None;
     let mut pr_cost: Option<f64> = None;
+    let mut op_addr: Option<[u8; TRUNCATED_HASHBYTES]> = None;
 
     for _ in 0..count {
         let key = msgpack::read_msgpack_uint(packed, &mut pos)?;
@@ -646,12 +663,21 @@ fn parse_announce_app_data_inner(
             KEY_CODINGRATE => codingrate = Some(msgpack::read_msgpack_uint(packed, &mut pos)?),
             KEY_IFAC_NETNAME => ifac_netname = read_str_or_nil(packed, &mut pos)?,
             KEY_IFAC_NETKEY => ifac_netkey = read_str_or_nil(packed, &mut pos)?,
-            // Weave/KISS radio specifics (deferred to sub-task (b)) and the
-            // 1.5.0 operator LXMF address: recognised on the wire but not yet
-            // surfaced; skip their values for now.
-            KEY_MODULATION | KEY_CHANNEL | KEY_OP_ADDR => {
-                msgpack::skip_msgpack_value(packed, &mut pos)?
+            KEY_OP_ADDR => {
+                if packed.get(pos) == Some(&0xc0) {
+                    pos += 1;
+                    op_addr = None;
+                } else {
+                    let bytes = msgpack::read_msgpack_bin(packed, &mut pos)?;
+                    if bytes.len() == TRUNCATED_HASHBYTES {
+                        let mut arr = [0u8; TRUNCATED_HASHBYTES];
+                        arr.copy_from_slice(bytes);
+                        op_addr = Some(arr);
+                    }
+                }
             }
+            // Weave/KISS radio specifics: recognised on the wire; skip for now.
+            KEY_MODULATION | KEY_CHANNEL => msgpack::skip_msgpack_value(packed, &mut pos)?,
             // Any other unknown key: skip for forward compatibility.
             _ => msgpack::skip_msgpack_value(packed, &mut pos)?,
         }
@@ -698,6 +724,7 @@ fn parse_announce_app_data_inner(
         impl_version,
         dst_cost,
         pr_cost,
+        op_addr,
         discovery_hash,
     })
 }

@@ -51,6 +51,12 @@ pub struct ReticulumNodeBuilder {
     outbound_socket_hook: Option<crate::socket_hook::OutboundSocketHook>,
     /// Explicit enable_transport override (takes priority over config value)
     enable_transport_explicit: Option<bool>,
+    /// Explicit static_transport_identity override (RNS 1.6.2)
+    static_transport_identity_explicit: Option<bool>,
+    /// Explicit stamp_destinations override
+    stamp_destinations_explicit: Option<bool>,
+    /// Explicit enforce_stamps override
+    enforce_stamps_explicit: Option<bool>,
     /// Explicit shared_instance override (takes priority over config value)
     share_instance_explicit: Option<bool>,
     /// Explicit instance_name override (takes priority over config value)
@@ -101,6 +107,9 @@ impl ReticulumNodeBuilder {
             corrupt_every: None,
             outbound_socket_hook: None,
             enable_transport_explicit: None,
+            static_transport_identity_explicit: None,
+            stamp_destinations_explicit: None,
+            enforce_stamps_explicit: None,
             share_instance_explicit: None,
             instance_name_explicit: None,
             flush_interval_secs_explicit: None,
@@ -629,6 +638,24 @@ impl ReticulumNodeBuilder {
         self
     }
 
+    /// Override RNS 1.6.2 `[reticulum] static_transport_identity`.
+    pub fn static_transport_identity(mut self, enabled: bool) -> Self {
+        self.static_transport_identity_explicit = Some(enabled);
+        self
+    }
+
+    /// Override RNS 1.6.2 `[stamps] stamp_destinations`.
+    pub fn stamp_destinations(mut self, enabled: bool) -> Self {
+        self.stamp_destinations_explicit = Some(enabled);
+        self
+    }
+
+    /// Override RNS 1.6.2 `[stamps] enforce_stamps`.
+    pub fn enforce_stamps(mut self, enabled: bool) -> Self {
+        self.enforce_stamps_explicit = Some(enabled);
+        self
+    }
+
     /// Override the link keepalive interval (seconds) for every link.
     ///
     /// Takes priority over the config `keepalive_interval`. When unset, the
@@ -836,28 +863,61 @@ impl ReticulumNodeBuilder {
         // Channel-backed RNode interfaces (factory closures, not file-config).
         let rnode_channels = self.rnode_channels;
 
+        // RNS 1.6.2 `static_transport_identity` semantics (Transport.py & Reticulum.py):
+        // When `enable_transport == false` and `static_transport_identity == false`,
+        // generate an ephemeral in-memory transport identity instead of persisting
+        // `<storage>/transport_identity`, and disable `discoverable` on interfaces.
+        let static_transport_identity = self
+            .static_transport_identity_explicit
+            .unwrap_or(config.reticulum.static_transport_identity);
+        let persist_transport_identity = enable_transport || static_transport_identity;
+
+        let mut interfaces = interfaces;
+        if !persist_transport_identity {
+            for iface in &mut interfaces {
+                if iface.discoverable {
+                    tracing::warn!(
+                        interface = %iface.name,
+                        "Interface is configured as discoverable, but transport is disabled and \
+                         static_transport_identity is not enabled; disabling discovery for this interface"
+                    );
+                    iface.discoverable = false;
+                }
+            }
+        }
+
         // Load or generate transport identity via FileIdentityStore
         let mut id_store = crate::file_identity_store::FileIdentityStore::new(&storage_path);
         let core_builder = if self.core_builder.identity_ref().is_none() {
-            use leviculum_core::identity_store::IdentityStore;
-            let identity = match id_store.load() {
-                Ok(Some(id)) => {
-                    tracing::info!("Loaded transport identity: {}", hex_short(id.hash()));
-                    tracing::info!(event = "IDENTITY", node = %hex_full(id.hash()));
-                    id
-                }
-                Ok(None) => {
-                    let id = Identity::generate(&mut rand_core::OsRng);
-                    id_store
-                        .save(&id)
-                        .map_err(|e| Error::Storage(format!("failed to save identity: {e}")))?;
-                    tracing::info!("Generated new transport identity: {}", hex_short(id.hash()));
-                    tracing::info!(event = "IDENTITY", node = %hex_full(id.hash()));
-                    id
-                }
-                Err(e) => return Err(Error::Storage(format!("failed to load identity: {e}"))),
-            };
-            self.core_builder.identity(identity)
+            if !persist_transport_identity {
+                let id = Identity::generate(&mut rand_core::OsRng);
+                tracing::info!(
+                    "Generated ephemeral transport identity (enable_transport=no, static_transport_identity=no): {}",
+                    hex_short(id.hash())
+                );
+                tracing::info!(event = "IDENTITY", node = %hex_full(id.hash()));
+                self.core_builder.identity(id)
+            } else {
+                use leviculum_core::identity_store::IdentityStore;
+                let identity = match id_store.load() {
+                    Ok(Some(id)) => {
+                        tracing::info!("Loaded transport identity: {}", hex_short(id.hash()));
+                        tracing::info!(event = "IDENTITY", node = %hex_full(id.hash()));
+                        id
+                    }
+                    Ok(None) => {
+                        let id = Identity::generate(&mut rand_core::OsRng);
+                        id_store
+                            .save(&id)
+                            .map_err(|e| Error::Storage(format!("failed to save identity: {e}")))?;
+                        tracing::info!("Generated new transport identity: {}", hex_short(id.hash()));
+                        tracing::info!(event = "IDENTITY", node = %hex_full(id.hash()));
+                        id
+                    }
+                    Err(e) => return Err(Error::Storage(format!("failed to load identity: {e}"))),
+                };
+                self.core_builder.identity(identity)
+            }
         } else {
             // Explicit identity, write to file so Python tools can read it.
             // A save failure is not fatal here (the identity is caller-supplied,
@@ -901,6 +961,39 @@ impl ReticulumNodeBuilder {
             .destination_cost
             .map(leviculum_core::stamps::cost_to_fp)
             .unwrap_or(leviculum_core::stamps::DEFAULT_DESTINATION_COST_FP);
+        let destination_value_fp = config
+            .reticulum
+            .destination_value
+            .map(leviculum_core::stamps::cost_to_fp)
+            .unwrap_or(leviculum_core::stamps::DEFAULT_DESTINATION_VALUE_FP)
+            .max(destination_cost_fp);
+        let pr_cost_fp = config
+            .reticulum
+            .pr_cost
+            .map(leviculum_core::stamps::cost_to_fp)
+            .unwrap_or(leviculum_core::stamps::DEFAULT_PR_COST_FP);
+        let pr_value_fp = config
+            .reticulum
+            .pr_value
+            .map(leviculum_core::stamps::cost_to_fp)
+            .unwrap_or(leviculum_core::stamps::DEFAULT_PR_VALUE_FP)
+            .max(pr_cost_fp);
+        let lr_cost_fp = config
+            .reticulum
+            .lr_cost
+            .map(leviculum_core::stamps::cost_to_fp)
+            .unwrap_or(leviculum_core::stamps::DEFAULT_LR_COST_FP);
+        let enforce_stamps = self
+            .enforce_stamps_explicit
+            .unwrap_or(config.reticulum.enforce_stamps);
+        let has_config = self.loaded_config.is_some() || self.config_path.is_some();
+        let stamp_destinations = self
+            .stamp_destinations_explicit
+            .unwrap_or(if has_config {
+                config.reticulum.stamp_destinations
+            } else {
+                false
+            });
 
         let tunnel_ext_info = config
             .reticulum
@@ -919,8 +1012,16 @@ impl ReticulumNodeBuilder {
                     .unwrap_or(env!("CARGO_PKG_VERSION"))
                     .to_string(),
                 transport_enabled: enable_transport,
-                dst_cost: 0.0,
-                pr_cost: 0.0,
+                dst_cost: if enforce_stamps {
+                    leviculum_core::stamps::fp_to_cost(destination_cost_fp)
+                } else {
+                    0.0
+                },
+                pr_cost: if enforce_stamps {
+                    leviculum_core::stamps::fp_to_cost(pr_cost_fp)
+                } else {
+                    0.0
+                },
             });
 
         let core_builder = core_builder
@@ -932,6 +1033,14 @@ impl ReticulumNodeBuilder {
                 remote_management_allowed,
             )
             .destination_cost_fp(destination_cost_fp)
+            .pr_cost_fp(pr_cost_fp)
+            .pr_value_fp(pr_value_fp)
+            .lr_cost_fp(lr_cost_fp)
+            .stamp_prs(config.reticulum.stamp_prs)
+            .stamp_lrs(config.reticulum.stamp_lrs)
+            .always_stamp_lrs(config.reticulum.always_stamp_lrs)
+            .stamps_enforced(enforce_stamps)
+            .lr_stamps_enforced(config.reticulum.lr_stamps_enforced)
             .tunnel_ext_info(tunnel_ext_info);
 
         // Build NodeCore (consumes storage, persistent data already loaded)
@@ -964,6 +1073,14 @@ impl ReticulumNodeBuilder {
             node.set_connect_instance(name.clone());
         }
         node.set_storage_path(storage_path.clone());
+        node.set_stamp_config(super::StampRuntimeConfig {
+            stamp_destinations,
+            destination_cost_fp,
+            destination_value_fp,
+            pr_cost_fp,
+            lr_cost_fp,
+            enforce_stamps,
+        });
         node.set_rnode_channels(rnode_channels);
         node.set_autoconnect_max(autoconnect_max);
         node.set_discovery_network_identity(discovery_network_identity);
@@ -996,7 +1113,7 @@ impl ReticulumNodeBuilder {
 }
 
 /// Format the first 8 bytes of a hash as hex for logging
-fn hex_short(hash: &[u8]) -> String {
+pub(super) fn hex_short(hash: &[u8]) -> String {
     use std::fmt::Write;
     let n = hash.len().min(8);
     hash[..n]

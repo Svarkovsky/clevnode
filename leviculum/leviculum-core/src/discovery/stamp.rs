@@ -52,8 +52,11 @@ pub const MIN_REQUIRED_STAMP_VALUE: u32 = 14;
 /// a build that violates it should not exist for a test to catch.
 const _: () = assert!(MIN_REQUIRED_STAMP_VALUE <= DEFAULT_STAMP_VALUE);
 
-/// Number of HKDF expansion rounds for the discovery workblock.
+/// Number of HKDF expansion rounds for legacy pre-1.6.1 discovery workblocks.
 pub const WORKBLOCK_EXPAND_ROUNDS: usize = 20;
+
+/// Number of HKDF expansion rounds for RNS 1.6.1+ discovery workblocks (`0` = no expansion).
+pub const WORKBLOCK_EXPAND_ROUNDS_FAST: usize = 0;
 
 /// Length (bytes) of one HKDF expansion round output.
 const ROUND_OUTPUT_LEN: usize = 256;
@@ -65,6 +68,9 @@ const ROUND_OUTPUT_LEN: usize = 256;
 /// msgpack(n)), context=None)`. The resulting workblock is `rounds * 256`
 /// bytes.
 pub fn stamp_workblock(material: &[u8], rounds: usize) -> Vec<u8> {
+    if rounds == 0 {
+        return material.to_vec();
+    }
     let mut workblock = Vec::with_capacity(rounds * ROUND_OUTPUT_LEN);
     let mut salt_input = Vec::with_capacity(material.len() + 9);
     for n in 0..rounds {

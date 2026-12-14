@@ -333,6 +333,9 @@ fn apply_reticulum_key(config: &mut ReticulumConfig, key: &str, value: &str) {
                 }
             }
         }
+        "static_transport_identity" => {
+            config.static_transport_identity = parse_bool(value);
+        }
         // Tolerate (accept without error) RNS 1.2.2..1.3.5 reticulum-level
         // keys we don't implement: blackhole_update_interval, default_ar_*,
         // egress_control, the ic_*/ic_pr_*/ec_pr_freq ingress/egress-control
@@ -344,12 +347,61 @@ fn apply_reticulum_key(config: &mut ReticulumConfig, key: &str, value: &str) {
 
 /// Apply one `key = value` from the `[stamps]` section (RNS 1.6.x).
 fn apply_stamps_key(config: &mut ReticulumConfig, key: &str, value: &str) {
-    if key == "destination_cost" {
-        if let Ok(v) = value.trim().parse::<f64>() {
-            if v.is_finite() {
-                config.destination_cost = Some(v);
+    match key {
+        "destination_cost" => {
+            if let Ok(v) = value.trim().parse::<f64>() {
+                if v.is_finite() {
+                    config.destination_cost = Some(v);
+                }
             }
         }
+        "destination_value" => {
+            if let Ok(v) = value.trim().parse::<f64>() {
+                if v.is_finite() {
+                    config.destination_value = Some(v);
+                }
+            }
+        }
+        "pr_cost" => {
+            if let Ok(v) = value.trim().parse::<f64>() {
+                if v.is_finite() {
+                    config.pr_cost = Some(v);
+                }
+            }
+        }
+        "pr_value" => {
+            if let Ok(v) = value.trim().parse::<f64>() {
+                if v.is_finite() {
+                    config.pr_value = Some(v);
+                }
+            }
+        }
+        "lr_cost" => {
+            if let Ok(v) = value.trim().parse::<f64>() {
+                if v.is_finite() {
+                    config.lr_cost = Some(v);
+                }
+            }
+        }
+        "enforce_stamps" | "stamps_enforced" => {
+            config.enforce_stamps = parse_bool(value);
+        }
+        "lr_stamps_enforced" | "enforce_lr_stamps" => {
+            config.lr_stamps_enforced = parse_bool(value);
+        }
+        "stamp_destinations" => {
+            config.stamp_destinations = parse_bool(value);
+        }
+        "stamp_prs" => {
+            config.stamp_prs = parse_bool(value);
+        }
+        "stamp_lrs" => {
+            config.stamp_lrs = parse_bool(value);
+        }
+        "always_stamp_lrs" => {
+            config.always_stamp_lrs = parse_bool(value);
+        }
+        _ => {}
     }
 }
 
@@ -487,6 +539,12 @@ fn apply_interface_key(iface: &mut InterfaceConfig, key: &str, value: &str) {
         "latitude" => iface.latitude = value.parse().ok(),
         "longitude" => iface.longitude = value.parse().ok(),
         "height" | "altitude" => iface.height = value.parse().ok(),
+        "discovery_lxmf_address" | "op_addr" => {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                iface.discovery_lxmf_address = Some(trimmed.to_string());
+            }
+        }
         "discovery_announce_interval" => {
             if let Ok(v) = value.parse::<u64>() {
                 if v >= 300 {

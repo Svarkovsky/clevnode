@@ -128,6 +128,16 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.x25519-dalek]
 opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
+[profile.dev.package.generic-array]
+opt-level = 3
+[profile.dev.package.cpufeatures]
+opt-level = 3
 
 # Strip debug info (not symbols) at link time. Rustc passes the right
 # flags per target, which avoids the post-link `strip --strip-all` that
@@ -141,6 +151,16 @@ opt-level = 3
 [profile.release.package.ed25519-dalek]
 opt-level = 3
 [profile.release.package.x25519-dalek]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.digest]
+opt-level = 3
+[profile.release.package.block-buffer]
+opt-level = 3
+[profile.release.package.generic-array]
+opt-level = 3
+[profile.release.package.cpufeatures]
 opt-level = 3
 
 [profile.release]

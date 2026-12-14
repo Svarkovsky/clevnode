@@ -254,8 +254,23 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
             .transport
             .next_hop_interface_hw_mtu(dest_hash.as_bytes());
 
-        // Create new outgoing link
-        let mut link = Link::new_outgoing(dest_hash, &mut self.rng);
+        // Determine RNS 1.6+ link-request keystamp cost:
+        // Use destination's announced lr_cost if known, else fall back to
+        // transport lr_cost_fp when `always_stamp_lrs` is enabled.
+        let lr_cost_fp = if self.transport_config().stamp_lrs {
+            if let Some(announced_cost) = self.transport.destination_lr_cost(dest_hash.as_bytes()) {
+                announced_cost
+            } else if self.transport_config().always_stamp_lrs {
+                self.transport_config().lr_cost_fp
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        // Create new outgoing link (with keystamp if required)
+        let mut link = Link::new_outgoing_with_stamp(dest_hash, lr_cost_fp, &mut self.rng);
         link.set_keepalive_override(self.transport_config().link_keepalive_secs);
         let packet = link.build_link_request_packet_with_transport(next_hop, hops, hw_mtu);
         link.set_hops(hops);
@@ -832,6 +847,40 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
 
         // Extract request data from packet payload
         let request_data = packet.data.as_slice();
+
+        // RNS 1.6+: optionally enforce link-request keystamp on RX.
+        if self.transport_config().lr_stamps_enforced {
+            let required_lr_cost = self
+                .destinations
+                .get(&dest_hash)
+                .map(|d| d.link_cost_fp())
+                .unwrap_or(crate::stamps::DEFAULT_LR_COST_FP);
+            if required_lr_cost > 0 {
+                let valid = if request_data.len() >= 64 {
+                    let mut peer_pub = [0u8; 32];
+                    let mut peer_sig_pub = [0u8; 32];
+                    peer_pub.copy_from_slice(&request_data[0..32]);
+                    peer_sig_pub.copy_from_slice(&request_data[32..64]);
+                    crate::stamps::validate_link_request_keystamp(
+                        dest_hash.as_bytes(),
+                        &peer_pub,
+                        &peer_sig_pub,
+                        required_lr_cost,
+                    )
+                    .is_some()
+                } else {
+                    false
+                };
+                if !valid {
+                    crate::tracing::debug!(
+                        dest = %HexShort(dest_hash.as_bytes()),
+                        required_fp = required_lr_cost,
+                        "Dropped link request failing keystamp requirement"
+                    );
+                    return;
+                }
+            }
+        }
 
         // Create the incoming link
         let iface_hw_mtu = self.transport.interface_hw_mtu(interface_index);

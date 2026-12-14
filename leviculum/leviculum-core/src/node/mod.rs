@@ -591,6 +591,23 @@ impl<R: CryptoRngCore, C: Clock, S: Storage> NodeCore<R, C, S> {
         self.destinations.remove(hash);
     }
 
+    /// Install a 14-byte RNS 1.6+ destination announce stamp on a registered
+    /// destination and return its computed Q8.8 value, or `None` if unknown or
+    /// without an identity.
+    pub fn set_destination_stamp(
+        &mut self,
+        hash: &DestinationHash,
+        stamp: [u8; crate::stamps::DST_STAMP_LEN],
+    ) -> Option<u32> {
+        self.destinations.get_mut(hash)?.set_stamp(stamp)
+    }
+
+    /// Return the Q8.8 value of a registered destination's installed announce
+    /// stamp, if any.
+    pub fn destination_stamp_value_fp(&self, hash: &DestinationHash) -> Option<u32> {
+        self.destinations.get(hash)?.stamp_value_fp()
+    }
+
     /// Install (or clear) the per-destination announce-suppression policy.
     ///
     /// `None` restores the default of announcing every eligible destination.
