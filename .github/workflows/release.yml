@@ -99,9 +99,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install QEMU User Static Emulation
+        if: matrix.qemu != ''
         run: |
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout="15" -qq || true
-          sudo apt-get install -y --no-install-recommends -qq qemu-user-static
+          sudo apt-get install -y --no-install-recommends -qq qemu-user-static || \
+            sudo apt-get install -y --no-install-recommends -qq qemu-user
 
       - name: Install Rust Nightly Toolchain
         run: |
@@ -152,7 +154,11 @@ jobs:
         run: |
           cd clevnode
           if [ -n "${{ matrix.qemu }}" ]; then
-            ${{ matrix.qemu }} ./clevnode --version
+            QEMU_BIN="${{ matrix.qemu }}"
+            if ! command -v "$QEMU_BIN" >/dev/null 2>&1; then
+              QEMU_BIN="${QEMU_BIN%-static}"
+            fi
+            "$QEMU_BIN" ./clevnode --version
           else
             ./clevnode --version
           fi
