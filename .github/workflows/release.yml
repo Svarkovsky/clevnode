@@ -198,7 +198,9 @@ jobs:
             -Zbuild-std-features=optimize_for_size
           cd ..
           STAMPGEN_BIN="leviculum/target/x86_64-unknown-linux-musl/release/leviculum-stampgen"
-          "$STAMPGEN_BIN" --help
+          STAMPGEN_HELP="$("$STAMPGEN_BIN" --help 2>&1 || true)"
+          echo "$STAMPGEN_HELP"
+          case "$STAMPGEN_HELP" in *"Usage: leviculum-stampgen"*) ;; *) exit 1 ;; esac
           mkdir -p Releases
           STAGE="$(mktemp -d)"
           cp "$STAMPGEN_BIN" "$STAGE/leviculum-stampgen"
