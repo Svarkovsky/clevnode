@@ -159,7 +159,7 @@ jobs:
 
       - name: Package Distribution Archive
         run: |
-          VERSION="${GITHUB_REF_NAME:-v0.1.2}"
+          VERSION="${GITHUB_REF_NAME:-v0.1.3}"
           TOOLCHAIN_BIN="$GITHUB_WORKSPACE/toolchains/${{ matrix.toolchain_dir }}/bin"
           CC_VER=$("${TOOLCHAIN_BIN}/${{ matrix.cc }}" --version | head -n 1)
           RUST_VER=$(rustc --version)
@@ -174,6 +174,36 @@ jobs:
             "${{ matrix.target }}" \
             "${{ matrix.cc }}" \
             "$CC_VER | $RUST_VER"
+
+      - name: Package Offline Stamp Generator (x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        env:
+          RUSTFLAGS: "-C force-unwind-tables=no -C embed-bitcode=no --remap-path-prefix=="
+        run: |
+          VERSION="${GITHUB_REF_NAME:-v0.1.3}"
+          cd leviculum
+          cargo +nightly build \
+            --target x86_64-unknown-linux-musl \
+            --release \
+            -p leviculum-std \
+            --bin leviculum-stampgen \
+            -Zbuild-std=std,panic_abort \
+            -Zbuild-std-features=optimize_for_size
+          cd ..
+          STAMPGEN_BIN="leviculum/target/x86_64-unknown-linux-musl/release/leviculum-stampgen"
+          "$STAMPGEN_BIN" --help
+          mkdir -p Releases
+          STAGE="$(mktemp -d)"
+          cp "$STAMPGEN_BIN" "$STAGE/leviculum-stampgen"
+          (
+            cd "$STAGE"
+            md5sum leviculum-stampgen > md5sums.txt
+            ZIP_NAME="leviculum-stampgen-${VERSION}-x86_64-generic-static.zip"
+            zip -r "$GITHUB_WORKSPACE/Releases/$ZIP_NAME" leviculum-stampgen md5sums.txt >/dev/null
+            cd "$GITHUB_WORKSPACE/Releases"
+            md5sum "$ZIP_NAME" > "$ZIP_NAME.md5"
+          )
+          rm -rf "$STAGE"
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
@@ -207,25 +237,25 @@ jobs:
       - name: Generate Release Notes
         run: |
           cat << 'NOTES' > release_notes.md
-          ## What's Changed in v0.1.2
+          ## What's Changed in v0.1.3
+
+          ### RNS 1.6.2 (RMAP v5.0) & RNS 1.6.1 Full Protocol Parity
+          - **Full PoW Stamp Emission & Enforcement:** Added fixed-point Q8.8 proof-of-work generation and validation across destination announces (`18`-byte `0xC1` outer stamp + `lr_cost_fp`), `64`-byte path requests (`[32..48]` tag + `[48..64]` `ext_payload`), and ephemeral X25519 link-request keystamps (`destination_lr_costs` cache, retry key regeneration). Added `[stamps]` INI settings including opt-in `enforce_stamps` and `lr_stamps_enforced`.
+          - **Atomic `.dstamp` Storage & Offline Generator (`leviculum-stampgen`):** Added Python-compatible MessagePack `<storage>/stamps/<dest_hash_hex>.dstamp` persistence, non-blocking background mining worker (`lev-dstamp`) with pending announce flush so startup never stalls, and standalone `leviculum-stampgen` for pre-mining stamps on fast hosts for MIPS/embedded routers.
+          - **Discovery & Bidirectional `tunnel.synthesize`:** Added RNS 1.6.1/1.6.2 discovery keys (`0xFD`..`0xFA`, `0xF0` `OP_ADDR`), fast `0`-round discovery workblock emission with legacy `20`-round fallback, `static_transport_identity`, `BackboneInterface` type preservation, and bidirectional `rnstransport.tunnel.synthesize` (`TunnelExtInfo`) across static and dynamic TCP interfaces.
+
+          ### Event Loop CPU Optimization & Network Hygiene
+          - **Low-CPU Storage & Driver Loop:** Added O(1) earliest path-expiry cache in `MemoryStorage`, zero-allocation deadline queries, `30s` throttled housekeeping, `10ms` event-loop poll floor, and consolidated `push_interface_state` locking.
+          - **RMAP Anti-Flood & Announce Shaping:** Extended stationary node re-announcement interval to `4` hours (`14 400s`), suppressed unprompted re-announcements on TCP reconnect, aligned `AnnounceReplay` and `cap.queue` emission-timestamp deduplication with Python RNS, inherited `bitrate`/`announce_cap` pacing on accepted TCP clients, and enforced the `hops >= 128` wire cutoff.
 
           ### Multi-Architecture Builds
-          Official standalone static release archives compiled against `musl libc` with pre-release QEMU execution verification for 6 hardware architectures:
+          Official standalone static release archives compiled against `musl libc` with pre-release QEMU execution verification for 6 hardware architectures (plus standalone `leviculum-stampgen` for `x86_64-generic`):
           - **mips-ath79-bigendian** (`mips-unknown-linux-musl`): Qualcomm Atheros AR9xxx/QCA95xx (OpenWrt `ath79`, soft-float).
           - **mipsel-ramips-littleendian** (`mipsel-unknown-linux-musl`): MediaTek/Ralink MT7620/MT7621/MT7628 (OpenWrt/Keenetic `ramips`, soft-float).
           - **armv7-cortexa7-hardfloat** (`armv7-unknown-linux-musleabihf`): Cortex-A7/A9, Raspberry Pi 2 / Zero 2W, Orange Pi (hard-float).
           - **arm64-aarch64** (`aarch64-unknown-linux-musl`): Cortex-A53/A72, Raspberry Pi 3/4/5, modern ARM routers and servers.
           - **x86_64-generic** (`x86_64-unknown-linux-musl`): 64-bit Intel / AMD servers, PC, and VPS.
           - **i686-x86-32bit** (`i686-unknown-linux-musl`): 32-bit x86 legacy hardware and thin clients.
-
-          ### Architecture & Resource Optimizations
-          - **In-Memory Ratchet Storage & Flash Wear Protection:** Eliminated individual file write-through for received remote ratchets. All known public ratchets are stored strictly in RAM (< 500 KB), eliminating 9,000+ micro-files, reclaiming ~37 MB on flash storage, and reducing flash drive write cycles by 99.9%.
-          - **Unified Tokio Runtime:** Consolidated FFI event bridge and driver network I/O into a single shared Tokio worker (`reticulum-node`). Reduced permanent OS threads from 5-6 down to exactly 3.
-          - **Clamped Thread Stacks:** Worker stack bounded to 128 KB via `thread_stack_size(128 * 1024)`. Virtual memory address space (`VmSize`) reduced from 33.2 MB to 19.8 - 25.0 MB, and peak memory spike (`VmPeak`) dropped from 47.8 MB to ~27.5 MB.
-          - **Traffic Counter Thread Elimination:** Gated background 1-second polling thread under `#[cfg(feature = "rpc")]`.
-          - **MIPS Hardware Acceleration:** Configured `opt-level = 3` for Curve25519/Ed25519/X25519 in release profile, unrolling 32-bit field multiplications for a 30-40% speedup on MIPS without FPU.
-          - **Fast Packet Deduplication:** Replaced SipHash-1-3 in packet cache with zero-overhead `FastHashBuilder` (direct 8-byte prefix lookup on SHA-256 digests).
-          - **Dead-Weight Elimination:** Removed regex dependencies (`regex-automata`, `regex-syntax`), isolated unused interface drivers (`kiss`, `pipe`, `rnode`, `serial`), and optionalized `serde_json`.
 
           ### Compilation Flags & Toolchain Matrix
           | Architecture | Target Triple | CFLAGS | LDFLAGS | C&nbsp;Library | Linker |
@@ -237,7 +267,7 @@ jobs:
           | **x86_64** | <sub>`x86_64-unknown-linux-musl`</sub> | <sub>`-Os -march=x86-64 -fno-ident -fno-stack-protector -fomit-frame-pointer -fno-unwind-tables -fno-asynchronous-unwind-tables`</sub> | <sub>`-static -Wl,--gc-sections -lpthread -lrt -lgcc -Wl,--build-id=none -Wl,-z,norelro -Wl,-O2 -Wl,--exclude-libs,ALL`</sub> | musl&nbsp;1.2.5 | GNU&nbsp;ld |
           | **i686&nbsp;32-bit** | <sub>`i686-unknown-linux-musl`</sub> | <sub>`-Os -march=i686 -fno-ident -fno-stack-protector -fomit-frame-pointer -fno-unwind-tables -fno-asynchronous-unwind-tables`</sub> | <sub>`-static -Wl,--gc-sections -lpthread -lrt -lgcc -Wl,--build-id=none -Wl,-z,norelro -Wl,-O2 -Wl,--exclude-libs,ALL`</sub> | musl&nbsp;1.2.5 | GNU&nbsp;ld |
 
-          All targets compiled with Rust Nightly (`-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size`).
+          All targets compiled with Rust Nightly (`-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size`) with SHA-256 and Curve25519/Ed25519/X25519 packages tuned at `opt-level = 3`.
           Each distribution ZIP contains `build_info.txt` with exact compilation flags, tools, and md5 checksums.
           NOTES
 
